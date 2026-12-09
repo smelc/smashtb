@@ -340,6 +340,18 @@ details[open] > summary > .chev { transform: rotate(90deg); }
 .b-closed { color: var(--danger); border-color: var(--danger); }
 .b-warn { color: #9a6700; border-color: #9a6700; }
 
+/* The label from $SMASHTB_PR_CLASSIFIER. It can be any length, so a long one
+   is cut short with an ellipsis, and the hover gives all of it. */
+.b-label {
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: help;
+}
+.b-labelled { color: var(--accent); border-color: var(--accent); }
+.b-pending { font-style: italic; border-style: dashed; }
+
 .actions { display: flex; flex: none; gap: 8px; }
 
 /* Merged or already approved, shown at the right of the header. The empty

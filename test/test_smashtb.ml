@@ -1,5 +1,6 @@
 (* Unit tests for the parts that do not need a browser: pull request URL
-   recognition, unified-diff parsing and Slack's message markup.  Run with `dune test`. *)
+   recognition, unified-diff parsing, Slack's message markup and the
+   classifier's labels.  Run with `dune test`. *)
 
 open Smashtb
 
@@ -295,6 +296,34 @@ let () =
     (Slack_text.permalink ~workspace:"https://w.slack.com/" ~channel:"C1"
        ~ts:"1.3" ~thread_ts:(Some "1.2")
     = "https://w.slack.com/archives/C1/p13?thread_ts=1.2&cid=C1");
+
+  (* What the classifier prints, as the label shown on a card. *)
+  let label name output expected =
+    let got = Pr_label.of_output output in
+    if got <> expected then begin
+      incr failures;
+      let show = function None -> "none" | Some l -> Printf.sprintf "%S" l in
+      Printf.printf "FAIL %s: %S -> %s, expected %s\n" name output (show got)
+        (show expected)
+    end
+  in
+  label "plain" "bugfix" (Some "bugfix");
+  label "trailing newline" "bugfix\n" (Some "bugfix");
+  label "windows line ending" "bugfix\r\n" (Some "bugfix");
+  label "surrounding blanks" " \t bugfix \n\n" (Some "bugfix");
+  label "inner spaces kept, squeezed" "needs  a   look" (Some "needs a look");
+  label "lines joined" "risky\nbackend\n" (Some "risky backend");
+  label "empty" "" None;
+  label "blank" " \n\t\r\n" None;
+  label "colours dropped" "\027[1;32mbugfix\027[0m\n" (Some "bugfix");
+  label "escape inside a word" "bug\027[0mfix" (Some "bugfix");
+  label "only escapes" "\027[0m\027[K\n" None;
+  label "lone escape" "a\027b" (Some "ab");
+  label "escape at the end" "bugfix\027" (Some "bugfix");
+  label "unfinished sequence" "bugfix\027[1;3" (Some "bugfix");
+  label "other control characters" "a\000b\007c\127d" (Some "a b c d");
+  label "utf-8 untouched" "s\xc3\xbbr \xe2\x9c\x85"
+    (Some "s\xc3\xbbr \xe2\x9c\x85");
 
   if !failures = 0 then print_endline "all tests passed"
   else begin

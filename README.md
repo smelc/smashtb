@@ -75,6 +75,39 @@ The list of pull requests survives a reload. **Clear** empties it.
 text it came from. Clicking one replays it as if typed: it clears the list,
 puts that text back in the box, and presses **Load**.
 
+## Labels from a classifier (optional)
+
+Point `SMASHTB_PR_CLASSIFIER` at a program of your own, and every pull request
+gets a label from it, next to its title:
+
+```
+export SMASHTB_PR_CLASSIFIER=/path/to/classify
+./run.sh
+```
+
+For each pull request it loads, smashtb runs the program with the pull
+request's address as its only argument:
+
+```
+classify https://github.com/org/repo/pull/4083
+```
+
+and the label is what it prints on its standard output.
+
+- The address is the one GitHub gives, so the owner and repository are spelled as on GitHub, whatever was pasted.
+- A label says *classifying…* until the program answers. At most three run at
+  once, the others waiting their turn, so a slow classifier leaves the server
+  free for the rest; a pull request removed in the meantime is skipped.
+  **Reload all** asks again.
+- A program that exits with an error, or gives no answer within two minutes,
+  leaves *classifier failed* on the card, the hover saying why.
+- A bare name is looked up in `PATH`, and a relative path is taken from where
+  `run.sh` was started. If that is not an executable file,
+  `run.sh` says so and starts without labels.
+
+The page cannot run programs, so the server started by `run.sh` runs it,
+for requests from its own page only, as it does for the Slack calls below.
+
 ## Slack (optional)
 
 smashtb can listen to Slack over Socket Mode. The `slack` badge in the top

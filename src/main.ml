@@ -531,6 +531,46 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
         (pr.truncated, "file list truncated", "b-warn");
       ]
   in
+  (* The classifier's label, after the badges. [classify] asks for it, and is
+     only called once the card is on the page: the classifier is skipped for a
+     card that is not, by the time its turn comes. *)
+  let label_el = El.span ~at:[ cls "badge b-label hidden" ] [] in
+  let classify () =
+    if Classifier.configured () then begin
+      let show ~style ~tip text =
+        El.set_children label_el [ txt text ];
+        El.set_at (Jstr.v "class")
+          (Some (Jstr.v ("badge b-label " ^ style)))
+          label_el;
+        El.set_at (Jstr.v "title") (Some (Jstr.v tip)) label_el
+      in
+      show ~style:"b-pending"
+        ~tip:"Waiting for $SMASHTB_PR_CLASSIFIER to label this pull request."
+        "classifying\xe2\x80\xa6";
+      (* GitHub's own address for it rather than the reference as pasted: the
+         owner and repository as GitHub spells them, even after a rename. *)
+      Fut.await
+        (Classifier.classify ~wanted:(fun () -> on_page card) pr.html_url)
+        (function
+          | Ok (Some label) ->
+              (* The label can be cut short on screen; the hover has it all. *)
+              show ~style:"b-labelled"
+                ~tip:
+                  (Printf.sprintf
+                     "%s\n\nThe label $SMASHTB_PR_CLASSIFIER gives %s." label
+                     (Gh.ref_to_string pr.pr_ref))
+                label
+          | Ok None -> El.set_class (Jstr.v "hidden") true label_el
+          | Error e ->
+              show ~style:"b-warn"
+                ~tip:
+                  (Printf.sprintf
+                     "$SMASHTB_PR_CLASSIFIER could not label %s: %s"
+                     (Gh.ref_to_string pr.pr_ref)
+                     e)
+                "classifier failed")
+    end
+  in
   let head =
     summary
       ~at:[ cls "pr-head" ]
@@ -551,7 +591,7 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
                    ]
                  [ txt (Gh.ref_to_string pr.pr_ref) ]
               :: El.span ~at:[ cls "pr-title" ] [ txt pr.title ]
-              :: badges);
+              :: (badges @ [ label_el ]));
             El.div
               ~at:[ cls "pr-line2" ]
               [
@@ -579,7 +619,7 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
   in
   El.set_children card
     [ head; El.div ~at:[ cls "pr-body" ] [ error_box; files_block ] ];
-  (card, set_parent)
+  (card, set_parent, classify)
 
 (* {1 Shell} *)
 
@@ -885,10 +925,14 @@ let () =
             settled ();
             on_api (Ok ());
             if listed () then begin
-              let card, set_parent =
+              let card, set_parent, classify =
                 render_pr ~token ~on_api ~on_gone:forget pr
               in
               El.set_children slot.el [ card ];
+              (* Now, rather than in [render_pr]: a card the classifier gets
+                 to must be on the page, or its turn is skipped. A reload
+                 replaces the card, which skips the old one's turn too. *)
+              classify ();
               loaded :=
                 Urls.add key
                   { slot with order = order_of_pr pr; set_parent }

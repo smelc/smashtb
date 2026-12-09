@@ -8,7 +8,14 @@
 # GITHUB_TOKEN must be set: it is baked into _site/config.js so the page can
 # authenticate against api.github.com. _site is gitignored; the token never
 # leaves this machine except in the Authorization header sent to GitHub.
+#
+# SMASHTB_PR_CLASSIFIER, optional, names a program that prints a label for the
+# pull request whose address it is given, https://github.com/owner/repo/pull/12.
+# The server runs it for the page.
 set -euo pipefail
+# Where we were started from: a relative SMASHTB_PR_CLASSIFIER means from
+# there, and the classifier runs there, like any command typed in that shell.
+INVOKED_FROM="$PWD"
 cd "$(dirname "$0")"
 
 BASE_PORT="${PORT:-8080}"
@@ -83,13 +90,40 @@ else
   fi
 fi
 
+# The pull request classifier is optional too. The page cannot run programs,
+# so the server below runs it, and the page only learns whether there is one.
+# A bare name is looked up in PATH; anything with a slash is a path.
+CLASSIFIER=""
+if [ -n "${SMASHTB_PR_CLASSIFIER:-}" ]; then
+  case "$SMASHTB_PR_CLASSIFIER" in
+    /*) candidate="$SMASHTB_PR_CLASSIFIER" ;;
+    */*) candidate="$INVOKED_FROM/$SMASHTB_PR_CLASSIFIER" ;;
+    *) candidate="$(type -P -- "$SMASHTB_PR_CLASSIFIER" || true)" ;;
+  esac
+  if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ]; then
+    # Absolute, and without any ../ on the way, as it is shown at startup.
+    CLASSIFIER="$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate")"
+  else
+    echo "SMASHTB_PR_CLASSIFIER=$SMASHTB_PR_CLASSIFIER is not an executable file;" >&2
+    echo "pull requests will not be labelled." >&2
+  fi
+fi
+if [ -n "$CLASSIFIER" ]; then CLASSIFIER_ON=true; else CLASSIFIER_ON=false; fi
+
 # JSON-encode the token so quotes and backslashes cannot break out of the string.
-GITHUB_TOKEN="${GITHUB_TOKEN:-}" SLACK_ON="$SLACK_ON" python3 - > _site/config.js <<'TOKEN_PY'
+GITHUB_TOKEN="${GITHUB_TOKEN:-}" SLACK_ON="$SLACK_ON" CLASSIFIER_ON="$CLASSIFIER_ON" \
+  python3 - > _site/config.js <<'TOKEN_PY'
 import json, os
 print("window.SMASHTB_GITHUB_TOKEN = %s;" % json.dumps(os.environ.get("GITHUB_TOKEN", "")))
 print("window.SMASHTB_SLACK = %s;" % os.environ["SLACK_ON"])
+print("window.SMASHTB_PR_CLASSIFIER = %s;" % os.environ["CLASSIFIER_ON"])
 TOKEN_PY
 chmod 600 _site/config.js
+
+# The server gets the classifier as found above: an absolute path, or nothing
+# when there is none it can run.
+export SMASHTB_PR_CLASSIFIER="$CLASSIFIER"
+export SMASHTB_INVOKED_FROM="$INVOKED_FROM"
 
 # Bind inside python rather than probing ports from the shell first: claiming
 # the port and serving on it are then a single step, so nobody else can take it
@@ -99,12 +133,14 @@ import errno
 import http.server
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 base, tries, directory = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
@@ -137,6 +173,23 @@ SLACK_METHODS = {
     "users.conversations",
     "users.info",
 }
+
+# The program that labels a pull request, given its address; "" when there is
+# none. It runs in the directory run.sh was started from.
+CLASSIFIER = os.environ.get("SMASHTB_PR_CLASSIFIER", "")
+# The only argument the classifier is ever given: a pull request's page on
+# github.com, with the owner, repository and number captured. Starting with
+# https:, it cannot pass for one of the classifier's options either. The names
+# allow what GitHub does: letters, digits and - in an owner, and . _ too in a
+# repository.
+PR_URL = re.compile(
+    r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/pull/([1-9][0-9]{0,9})"
+)
+CLASSIFIER_CWD = os.environ.get("SMASHTB_INVOKED_FROM") or os.getcwd()
+CLASSIFIER_TIMEOUT = 120  # seconds
+# The classifiers running now, so that stopping the server stops them too.
+classifiers = set()
+classifiers_lock = threading.Lock()
 
 RELOAD_JS = b"""<script>
 (function () {
@@ -209,6 +262,69 @@ def watcher():
             print("rebuilt, reloading %s" % url, flush=True)
 
 
+def kill_group(proc, sig):
+    """Send [sig] to [proc] and to everything it started."""
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        pass  # already gone
+
+
+def run_classifier(url, short):
+    """Run the classifier on the pull request at [url], a match of PR_URL,
+    [short] being its owner/repo#12 form, for the terminal. Returns (True,
+    what it printed) when it succeeds, else (False, why)."""
+    name = os.path.basename(CLASSIFIER)
+    try:
+        proc = subprocess.Popen(
+            [CLASSIFIER, url],
+            cwd=CLASSIFIER_CWD,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            # A process group of its own, so that whatever it starts in turn
+            # can be stopped along with it.
+            start_new_session=True,
+        )
+    except OSError as e:
+        return False, "could not run %s: %s" % (CLASSIFIER, e.strerror or e)
+    with classifiers_lock:
+        classifiers.add(proc)
+    try:
+        try:
+            out, err = proc.communicate(timeout=CLASSIFIER_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            kill_group(proc, signal.SIGKILL)
+            try:
+                out, err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                # Something it started left its group and holds the pipes.
+                out, err = b"", b""
+            log_classifier(short, err)
+            return False, "%s gave no answer within %d s" % (name, CLASSIFIER_TIMEOUT)
+    finally:
+        with classifiers_lock:
+            classifiers.discard(proc)
+    if proc.returncode != 0:
+        log_classifier(short, err)
+        if proc.returncode < 0:
+            how = "was stopped by signal %d" % -proc.returncode
+        else:
+            how = "exited with code %d" % proc.returncode
+        # Its last words are usually what went wrong; all of them go to the
+        # terminal.
+        lines = [s.strip() for s in (err or out).decode("utf-8", "replace").splitlines()]
+        last = next((s for s in reversed(lines) if s), "")
+        return False, "%s %s%s" % (name, how, ": " + last if last else "")
+    return True, out.decode("utf-8", "replace")
+
+
+def log_classifier(short, err):
+    """Print what a failing classifier said on its standard error."""
+    for line in err.decode("utf-8", "replace").splitlines():
+        print("classifier %s | %s" % (short, line), flush=True)
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=directory, **kwargs)
@@ -247,6 +363,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self.slack(method, SLACK_USER_TOKEN, body)
             else:
                 self.send_error(404)
+        elif path == "/classify":
+            self.classify(body)
         else:
             self.send_error(404)
 
@@ -289,12 +407,36 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             msg = "could not reach slack.com: %s" % getattr(e, "reason", e)
             self.send_json(502, json.dumps({"ok": False, "error": msg}).encode())
 
+    def classify(self, body):
+        """Run the classifier on the pull request address in [body], form
+        encoded, and send back what it printed."""
+        if not CLASSIFIER:
+            self.send_json(200, b'{"ok": false, "error": "no classifier is set"}')
+            return
+        fields = urllib.parse.parse_qs(body.decode("utf-8", "replace"))
+        url = fields.get("url", [""])[0]
+        m = PR_URL.fullmatch(url)
+        if not m:
+            msg = "not a pull request on github.com: %r" % url
+            self.send_json(400, json.dumps({"ok": False, "error": msg}).encode())
+            return
+        ok, said = run_classifier(url, "%s/%s#%s" % m.groups())
+        if ok:
+            self.send_json(200, json.dumps({"ok": True, "output": said}).encode())
+        else:
+            self.send_json(502, json.dumps({"ok": False, "error": said}).encode())
+
     def send_json(self, status, data):
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            # The page went away while we worked, as it does when it reloads
+            # during a slow classifier: nobody is left to answer.
+            pass
 
     def index_with_reload(self):
         try:
@@ -373,6 +515,8 @@ signal.signal(signal.SIGHUP, stop)
 
 url = "http://localhost:%d/" % port
 print("smashtb serving on %s  (Ctrl-C to stop)" % url)
+if CLASSIFIER:
+    print("labelling pull requests with %s, run in %s" % (CLASSIFIER, CLASSIFIER_CWD))
 print("watching for edits; the browser reloads itself after each rebuild", flush=True)
 
 # dune's output goes through a pipe rather than straight to the terminal. On a
@@ -403,6 +547,9 @@ try:
 except KeyboardInterrupt:
     print()
 finally:
+    with classifiers_lock:
+        for proc in list(classifiers):
+            kill_group(proc, signal.SIGTERM)
     dune.terminate()
     try:
         dune.wait(timeout=5)

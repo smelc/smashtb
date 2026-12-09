@@ -15,6 +15,9 @@ let set_disabled el b =
 let set_open el b =
   El.set_at (Jstr.v "open") (if b then Some Jstr.empty else None) el
 
+(* Whether [el] is in the document, rather than removed from it or not yet
+   added. Brr has no binding for this. *)
+let on_page el = Jv.to_bool (Jv.get (El.to_jv el) "isConnected")
 let details ?(at = []) children = El.v ~at (Jstr.v "details") children
 let summary ?(at = []) children = El.v ~at (Jstr.v "summary") children
 

@@ -26,41 +26,7 @@ let configured () =
 
 (* {1 Web API, through run.sh} *)
 
-(* The custom header is what keeps other web sites out: they cannot set it on a
-   request to localhost without a preflight, and run.sh answers none. *)
-let post path params : Jv.t Task.t =
-  let headers =
-    Fetch.Headers.of_assoc
-      [
-        (Jstr.v "Content-Type", Jstr.v "application/x-www-form-urlencoded");
-        (Jstr.v "X-Smashtb", Jstr.v "1");
-      ]
-  in
-  let body =
-    Fetch.Body.of_jstr
-      (Uri.Params.to_jstr
-         (Uri.Params.of_assoc
-            (List.map (fun (k, v) -> (Jstr.v k, Jstr.v v)) params)))
-  in
-  let init = Fetch.Request.init ~method':(Jstr.v "POST") ~headers ~body () in
-  Fut.bind (Fetch.url ~init (Jstr.v path)) @@ function
-  | Error e -> Fut.return (Error (Task.error_message e))
-  | Ok resp -> (
-      let status = Fetch.Response.status resp in
-      Fut.bind (Fetch.Body.text (Fetch.Response.as_body resp)) @@ function
-      | Error e -> Fut.return (Error (Task.error_message e))
-      | Ok text -> (
-          match Json.decode text with
-          | Error _ ->
-              Fut.return
-                (Error
-                   (Printf.sprintf "HTTP %d from the local server: %s" status
-                      (Jstr.to_string text)))
-          | Ok j ->
-              if J.bool j "ok" then return j
-              else Fut.return (Error (J.str ~default:"unknown error" j "error"))
-          ))
-
+let post = Local_server.post
 let call meth params = post ("/slack/api/" ^ meth) params
 
 type me = {
