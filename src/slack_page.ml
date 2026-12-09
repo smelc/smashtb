@@ -430,7 +430,8 @@ let create ~(me : Slack.me Task.t) ~config =
           [
             button "\xe2\x86\x90 Channels" (fun () -> go_to Channels);
             button ~classes:"btn primary"
-              "Next: back to pull requests \xe2\x86\x92" (fun () -> go "");
+              "Next: save, and back to pull requests \xe2\x86\x92" (fun () ->
+                go "");
           ];
       ];
     El.set_children results [ note "Fetching the latest messages\xe2\x80\xa6" ];
