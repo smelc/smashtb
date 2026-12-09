@@ -1,6 +1,6 @@
 (* Unit tests for the parts that do not need a browser: pull request URL
    recognition, unified-diff parsing, Slack's message markup and the
-   classifier's labels.  Run with `dune test`. *)
+   classifier's labels and their colours.  Run with `dune test`. *)
 
 open Smashtb
 
@@ -324,6 +324,56 @@ let () =
   label "other control characters" "a\000b\007c\127d" (Some "a b c d");
   label "utf-8 untouched" "s\xc3\xbbr \xe2\x9c\x85"
     (Some "s\xc3\xbbr \xe2\x9c\x85");
+
+  (* Label colours. *)
+  check "hex" (Label_color.of_hex "d73a4a" = Some { r = 215; g = 58; b = 74 });
+  check "hex upper case, with #"
+    (Label_color.of_hex "#0366D6" = Some { r = 3; g = 102; b = 214 });
+  check "hex black" (Label_color.of_hex "000000" = Some { r = 0; g = 0; b = 0 });
+  check "hex too short" (Label_color.of_hex "fff" = None);
+  check "hex too long" (Label_color.of_hex "d73a4a0" = None);
+  check "hex not hex" (Label_color.of_hex "d73g4a" = None);
+  check "hex empty" (Label_color.of_hex "" = None);
+  check "hex only #" (Label_color.of_hex "#" = None);
+  check "hex with spaces" (Label_color.of_hex " d73a4a" = None);
+  (* Hue, saturation and lightness as GitHub's own pages set them, read off
+     github.com, then a few by hand. *)
+  let hsl name (r, g, b) expected =
+    let props = Label_color.css_properties { r; g; b } in
+    let got =
+      List.map
+        (fun n -> int_of_string (List.assoc n props))
+        [ "--label-h"; "--label-s"; "--label-l" ]
+    in
+    if got <> expected then begin
+      incr failures;
+      Printf.printf "FAIL %s: (%d, %d, %d) -> [%s], expected [%s]\n" name r g b
+        (String.concat "; " (List.map string_of_int got))
+        (String.concat "; " (List.map string_of_int expected))
+    end
+  in
+  hsl "github, pale blue" (197, 222, 245) [ 209; 71; 87 ];
+  hsl "github, cyan" (22, 226, 226) [ 180; 82; 49 ];
+  hsl "github, indigo" (39, 0, 175) [ 253; 100; 34 ];
+  hsl "github, blue" (3, 102, 214) [ 212; 97; 43 ];
+  hsl "github, green, hue on a half" (57, 217, 101) [ 137; 68; 54 ];
+  hsl "bug red" (215, 58, 74) [ 354; 66; 54 ];
+  hsl "pure red" (255, 0, 0) [ 0; 100; 50 ];
+  hsl "pure blue" (0, 0, 255) [ 240; 100; 50 ];
+  hsl "grey" (153, 153, 153) [ 0; 0; 60 ];
+  hsl "black" (0, 0, 0) [ 0; 0; 0 ];
+  hsl "white" (255, 255, 255) [ 0; 0; 100 ];
+  hsl "hue rounding up to 360 is 0" (255, 0, 1) [ 0; 100; 50 ];
+  check "css properties, names and order"
+    (Label_color.css_properties { r = 215; g = 58; b = 74 }
+    = [
+        ("--label-r", "215");
+        ("--label-g", "58");
+        ("--label-b", "74");
+        ("--label-h", "354");
+        ("--label-s", "66");
+        ("--label-l", "54");
+      ]);
 
   if !failures = 0 then print_endline "all tests passed"
   else begin

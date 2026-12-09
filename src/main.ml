@@ -426,7 +426,9 @@ let render_base (pr : Gh.pr) =
   (el, set_parent)
 
 let render_pr ~token ~(on_api : (unit, string) result -> unit)
-    ~(on_gone : Gh.pr_ref -> unit) (pr : Gh.pr) =
+    ~(on_gone : Gh.pr_ref -> unit)
+    ~(repo_labels : owner:string -> repo:string -> Gh.label list Task.t)
+    (pr : Gh.pr) =
   let files = List.map render_file pr.files in
   let file_els = List.map fst files in
   let n = List.length pr.files in
@@ -547,19 +549,81 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
       show ~style:"b-pending"
         ~tip:"Waiting for $SMASHTB_PR_CLASSIFIER to label this pull request."
         "classifying\xe2\x80\xa6";
+      (* Only when GitHub's colours are wanted, and asked for alongside the
+         classifier, so that they are usually in by the time the label is. *)
+      let labels =
+        if Classifier.true_label_colors () then
+          Some (repo_labels ~owner:pr.pr_ref.owner ~repo:pr.pr_ref.repo)
+        else None
+      in
+      let repo = pr.pr_ref.owner ^ "/" ^ pr.pr_ref.repo in
+      let gives =
+        Printf.sprintf "The label $SMASHTB_PR_CLASSIFIER gives %s"
+          (Gh.ref_to_string pr.pr_ref)
+      in
+      (* The label in the page's own colour, [why] saying why it is not in
+         GitHub's, when that was wanted. The label can be cut short on screen;
+         the hover has it all. *)
+      let plain ?why label =
+        show ~style:"b-labelled"
+          ~tip:
+            (Printf.sprintf "%s\n\n%s.%s" label gives
+               (match why with None -> "" | Some why -> " " ^ why))
+          label
+      in
+      (* A label that is also one of the repository's labels on GitHub, case
+         ignored as GitHub ignores it, takes that label's colour, drawn as
+         GitHub draws it. Any other keeps the page's own colour. *)
+      let show_label label labels =
+        let plain why = plain ~why label in
+        let same_name (l : Gh.label) =
+          String.lowercase_ascii l.name = String.lowercase_ascii label
+        in
+        match Result.map (List.find_opt same_name) labels with
+        | Error e ->
+            plain
+              (Printf.sprintf
+                 "Its colour is unknown: %s's labels on GitHub could not be \
+                  read: %s"
+                 repo e)
+        | Ok None ->
+            plain
+              (Printf.sprintf
+                 "%s has no label of that name on GitHub, so no colour for it."
+                 repo)
+        | Ok (Some l) -> (
+            match Smashtb.Label_color.of_hex l.color with
+            | None ->
+                plain
+                  (Printf.sprintf
+                     "%s has a label of that name on GitHub, but its colour, \
+                      %S, cannot be read."
+                     repo l.color)
+            | Some c ->
+                let described =
+                  match l.description with None -> "" | Some d -> "\n" ^ d
+                in
+                show ~style:"b-gh"
+                  ~tip:
+                    (Printf.sprintf
+                       "%s%s\n\n\
+                        %s, in the colour of %s's label of that name on GitHub."
+                       label described gives repo)
+                  label;
+                List.iter
+                  (fun (p, v) ->
+                    El.set_inline_style (Jstr.v p) (Jstr.v v) label_el)
+                  (Smashtb.Label_color.css_properties c))
+      in
       (* GitHub's own address for it rather than the reference as pasted: the
          owner and repository as GitHub spells them, even after a rename. *)
       Fut.await
         (Classifier.classify ~wanted:(fun () -> on_page card) pr.html_url)
         (function
-          | Ok (Some label) ->
-              (* The label can be cut short on screen; the hover has it all. *)
-              show ~style:"b-labelled"
-                ~tip:
-                  (Printf.sprintf
-                     "%s\n\nThe label $SMASHTB_PR_CLASSIFIER gives %s." label
-                     (Gh.ref_to_string pr.pr_ref))
-                label
+          | Ok (Some label) -> (
+              match labels with
+              | None -> plain label
+              | Some labels -> Fut.await labels (show_label label))
           | Ok None -> El.set_class (Jstr.v "hidden") true label_el
           | Error e ->
               show ~style:"b-warn"
@@ -819,6 +883,22 @@ let () =
   (* url -> the slot showing that pull request, so a card can be found again to
      replace or remove it. *)
   let loaded : slot Urls.t ref = ref Urls.empty in
+  (* owner/repo, lower-cased as GitHub ignores case there -> its labels, asked
+     of GitHub once a session, for the colours of the classifier's labels. A
+     failed request is forgotten, so that the next card tries again. *)
+  let labels_by_repo = ref Urls.empty in
+  let repo_labels ~owner ~repo =
+    let key = String.lowercase_ascii (owner ^ "/" ^ repo) in
+    match Urls.find_opt key !labels_by_repo with
+    | Some labels -> labels
+    | None ->
+        let labels = Gh.repo_labels ~token ~owner ~repo in
+        labels_by_repo := Urls.add key labels !labels_by_repo;
+        Fut.await labels (function
+          | Ok _ -> ()
+          | Error _ -> labels_by_repo := Urls.remove key !labels_by_repo);
+        labels
+  in
   (* Fetches in flight, so the "Loading..." line can clear once they settle. *)
   let pending = ref 0 in
   let list_el = El.div ~at:[ cls "list" ] [] in
@@ -926,7 +1006,7 @@ let () =
             on_api (Ok ());
             if listed () then begin
               let card, set_parent, classify =
-                render_pr ~token ~on_api ~on_gone:forget pr
+                render_pr ~token ~on_api ~on_gone:forget ~repo_labels pr
               in
               El.set_children slot.el [ card ];
               (* Now, rather than in [render_pr]: a card the classifier gets

@@ -2,9 +2,14 @@
 
 module J = Jread
 
-let configured () =
-  let v = Jv.get Jv.global "SMASHTB_PR_CLASSIFIER" in
+(* A boolean run.sh writes into config.js; [false] when it is absent, as in a
+   page served without it. *)
+let flag name =
+  let v = Jv.get Jv.global name in
   (not (Jv.is_none v)) && Jv.to_bool v
+
+let configured () = flag "SMASHTB_PR_CLASSIFIER"
+let true_label_colors () = flag "SMASHTB_PR_TRUE_LABEL_COLORS"
 
 (* {1 Taking turns}
 

@@ -182,6 +182,32 @@ let fetch_pr ~token (r : pr_ref) : pr Task.t =
       approved_by = Smashtb.Reviews.approvers reviews;
     }
 
+type label = { name : string; color : string; description : string option }
+
+let label_of_json j =
+  {
+    name = J.str j "name";
+    color = J.str j "color";
+    description =
+      (match J.str_opt j "description" with
+      | Some "" | None -> None
+      | Some d -> Some d);
+  }
+
+let repo_labels ~token ~owner ~repo : label list Task.t =
+  let rec page n acc =
+    let url =
+      Printf.sprintf "%s/repos/%s/%s/labels?per_page=%d&page=%d" api owner repo
+        per_page n
+    in
+    let* j = get ~token url in
+    let batch = J.list label_of_json j in
+    let acc = acc @ batch in
+    if List.length batch < per_page || n >= max_pages then return acc
+    else page (n + 1) acc
+  in
+  page 1 []
+
 let approve ~token ?(body = "") (r : pr_ref) : unit Task.t =
   let url =
     Printf.sprintf "%s/repos/%s/%s/pulls/%d/reviews" api r.owner r.repo r.number

@@ -11,7 +11,8 @@
 #
 # SMASHTB_PR_CLASSIFIER, optional, names a program that prints a label for the
 # pull request whose address it is given, https://github.com/owner/repo/pull/12.
-# The server runs it for the page.
+# The server runs it for the page. SMASHTB_PR_TRUE_LABEL_COLORS=1 shows a label
+# named like one of the repository's labels on GitHub in that label's colour.
 set -euo pipefail
 # Where we were started from: a relative SMASHTB_PR_CLASSIFIER means from
 # there, and the classifier runs there, like any command typed in that shell.
@@ -110,13 +111,30 @@ if [ -n "${SMASHTB_PR_CLASSIFIER:-}" ]; then
 fi
 if [ -n "$CLASSIFIER" ]; then CLASSIFIER_ON=true; else CLASSIFIER_ON=false; fi
 
+# With SMASHTB_PR_TRUE_LABEL_COLORS=1, a label named like one of the
+# repository's labels on GitHub is shown in that label's colour. Only 1 turns
+# it on; any other value but 0 is likely a typo, so it is pointed out.
+case "${SMASHTB_PR_TRUE_LABEL_COLORS:-}" in
+  1) TRUE_COLORS_ON=true ;;
+  '' | 0) TRUE_COLORS_ON=false ;;
+  *)
+    TRUE_COLORS_ON=false
+    echo "SMASHTB_PR_TRUE_LABEL_COLORS=$SMASHTB_PR_TRUE_LABEL_COLORS is not 1;" >&2
+    echo "labels keep the page's own colour." >&2
+    ;;
+esac
+if [ "$TRUE_COLORS_ON" = true ] && [ "$CLASSIFIER_ON" = false ]; then
+  echo "SMASHTB_PR_TRUE_LABEL_COLORS=1 does nothing without a classifier." >&2
+fi
+
 # JSON-encode the token so quotes and backslashes cannot break out of the string.
 GITHUB_TOKEN="${GITHUB_TOKEN:-}" SLACK_ON="$SLACK_ON" CLASSIFIER_ON="$CLASSIFIER_ON" \
-  python3 - > _site/config.js <<'TOKEN_PY'
+  TRUE_COLORS_ON="$TRUE_COLORS_ON" python3 - > _site/config.js <<'TOKEN_PY'
 import json, os
 print("window.SMASHTB_GITHUB_TOKEN = %s;" % json.dumps(os.environ.get("GITHUB_TOKEN", "")))
 print("window.SMASHTB_SLACK = %s;" % os.environ["SLACK_ON"])
 print("window.SMASHTB_PR_CLASSIFIER = %s;" % os.environ["CLASSIFIER_ON"])
+print("window.SMASHTB_PR_TRUE_LABEL_COLORS = %s;" % os.environ["TRUE_COLORS_ON"])
 TOKEN_PY
 chmod 600 _site/config.js
 
@@ -517,6 +535,9 @@ url = "http://localhost:%d/" % port
 print("smashtb serving on %s  (Ctrl-C to stop)" % url)
 if CLASSIFIER:
     print("labelling pull requests with %s, run in %s" % (CLASSIFIER, CLASSIFIER_CWD))
+    # The same test as run.sh's, which told the page.
+    if os.environ.get("SMASHTB_PR_TRUE_LABEL_COLORS") == "1":
+        print("labels named like a repository's labels take their colours on GitHub")
 print("watching for edits; the browser reloads itself after each rebuild", flush=True)
 
 # dune's output goes through a pipe rather than straight to the terminal. On a

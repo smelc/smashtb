@@ -95,6 +95,9 @@ classify https://github.com/org/repo/pull/4083
 and the label is what it prints on its standard output.
 
 - The address is the one GitHub gives, so the owner and repository are spelled as on GitHub, whatever was pasted.
+- Labels are blue. With `SMASHTB_PR_TRUE_LABEL_COLORS=1`, a label named like
+  one of the repository's labels on GitHub, case ignored, takes that label's
+  colour instead, drawn as GitHub draws it in light and dark mode.
 - A label says *classifying…* until the program answers. At most three run at
   once, the others waiting their turn, so a slow classifier leaves the server
   free for the rest; a pull request removed in the meantime is skipped.

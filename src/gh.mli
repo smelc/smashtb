@@ -77,3 +77,19 @@ val is_auth_error : string -> bool
 (** [is_auth_error msg] is [true] when [msg], an error from this module, says
     the token was refused (HTTP 401) or lacks a permission (HTTP 403), rather
     than something about a pull request. *)
+
+(** {1 Labels} *)
+
+type label = {
+  name : string;  (** unique within its repository, case ignored *)
+  color : string;
+      (** six hexadecimal digits, without [#], see {!Smashtb.Label_color.of_hex}
+      *)
+  description : string option;
+}
+(** A label defined in a repository. *)
+
+val repo_labels :
+  token:string -> owner:string -> repo:string -> label list Task.t
+(** [repo_labels ~token ~owner ~repo] is the labels defined in [owner/repo], the
+    first 1000 at most, a hundred per request. *)

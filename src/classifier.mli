@@ -10,6 +10,11 @@ val configured : unit -> bool
 (** [configured ()] is whether run.sh found a classifier it can run. When it did
     not, {!classify} fails every time. *)
 
+val true_label_colors : unit -> bool
+(** [true_label_colors ()] is whether run.sh was started with
+    [SMASHTB_PR_TRUE_LABEL_COLORS=1], asking for a label named like one of the
+    repository's labels on GitHub to be shown in that label's colour. *)
+
 val classify : wanted:(unit -> bool) -> string -> string option Task.t
 (** [classify ~wanted url] is the label the classifier gives the pull request
     whose page on github.com is [url], or [None] when it printed nothing. It
