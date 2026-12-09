@@ -74,7 +74,7 @@ dune build
 
 rm -rf _site
 mkdir -p _site
-cp web/index.html web/style.css _site/
+cp web/index.html web/style.css web/favicon.svg _site/
 cp _build/default/src/main.bc.js _site/smashtb.js
 
 # Slack is optional, and needs both tokens: the user token reads as you, the
@@ -170,6 +170,7 @@ SOURCES = [
     ("_build/default/src/main.bc.js", "smashtb.js"),
     ("web/index.html", "index.html"),
     ("web/style.css", "style.css"),
+    ("web/favicon.svg", "favicon.svg"),
 ]
 
 version = 0

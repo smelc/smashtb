@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- smashtb's icon: a tennis racket, head up and to the right, and a ball.
+       Drawn upright, then turned 45 degrees about the centre. Colours follow
+       the page's accent, lighter on dark tab bars. Kept to a few thick
+       strokes, so that it still reads at 16 pixels. -->
+  <style>
+    .frame, .strings { stroke: #0969da; }
+    .grip { stroke: #1f2328; }
+    .ball { fill: #d4e300; stroke: #7c8500; }
+    .seam { stroke: #ffffff; }
+    @media (prefers-color-scheme: dark) {
+      .frame, .strings { stroke: #4493f8; }
+      .grip { stroke: #e6edf3; }
+      .ball { stroke: #d4e300; }
+    }
+  </style>
+  <defs>
+    <clipPath id="head">
+      <ellipse cx="16" cy="10" rx="7.4" ry="9" />
+    </clipPath>
+  </defs>
+  <g transform="rotate(45 16 16)" fill="none" stroke-linecap="round">
+    <path class="strings" stroke-width="1.2" opacity="0.6" clip-path="url(#head)"
+          d="M13.5 0V20M18.5 0V20M6 7.5H26M6 12.5H26" />
+    <path class="frame" stroke-width="2.8" stroke-linejoin="round"
+          d="M13.4 18.2 16 22.6 18.6 18.2" />
+    <ellipse class="frame" cx="16" cy="10" rx="7.4" ry="9" stroke-width="2.8" />
+    <path class="grip" stroke-width="3.8" d="M16 23.6V30.4" />
+  </g>
+  <circle class="ball" cx="6.4" cy="6.4" r="4.3" stroke-width="1" />
+  <path class="seam" fill="none" stroke-width="1" stroke-linecap="round"
+        d="M3 4.4C5.6 4.8 7.9 7 8.6 10" />
+</svg>
