@@ -1,7 +1,7 @@
 [![ocaml](https://github.com/smelc/smashtb/actions/workflows/ocaml.yml/badge.svg)](https://github.com/smelc/smashtb/actions/workflows/ocaml.yml)
 [![shellcheck](https://github.com/smelc/smashtb/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/smelc/smashtb/actions/workflows/shellcheck.yml)
 
-# smashtb
+# smashtb - _smash that button_
 
 A single-page app for working through a batch of GitHub pull requests. Paste
 the links, read the diffs, approve or dismiss each one.
