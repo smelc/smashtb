@@ -156,19 +156,18 @@ review status <id>
   read from its file each time the pull request is loaded. Raw HTML in it is
   dropped, and images are shown as links, so a review loads nothing.
 
-`examples/opencode_reviewer.py` is such a reviewer, asking
-[opencode](https://opencode.ai) for the review. It gives opencode the pull
-request's description and diff, fetched with `gh`, and an agent that can read
-files and run commands such as `git log`. Commands run in a
-[bubblewrap](https://github.com/containers/bubblewrap) sandbox, with no network
-and nothing writable, so the agent cannot post or change anything; without
-`bwrap`, it only reads files. The comment at its top lists its settings, such
-as the labels to review and where your clones are:
+`examples/opencode_reviewer.py` is such a reviewer, asking [opencode](https://opencode.ai) for the review.
+It checks the pull request out, with its base as `main`, and gives opencode the
+instructions of the repository's reviewer agent,
+`~/dev/opencode-mono-clone/.opencode/agents/reviewer.md`. The agent can read files and run
+commands such as `git diff`, but only in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox, with no network
+and nothing writable, so it cannot post or change anything. The comment at its
+top lists its settings, such as the labels to review, and how to point it at
+another repository:
 
 ```
 export SMASHTB_REVIEWER=examples/opencode_reviewer.py
 export OPENCODE_REVIEWER_LABELS=review-P0,review-P1
-export OPENCODE_REVIEWER_REPOS=org/repo=$HOME/src/repo
 ```
 
 ## Slack (optional)

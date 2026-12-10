@@ -1,42 +1,52 @@
 #!/usr/bin/env python3
-"""An AI reviewer for smashtb, asking opencode to review a pull request.
+"""An AI reviewer for smashtb, asking opencode to review a pull request of
+a repository, using that repository' reviewer agent.
 
 Point SMASHTB_REVIEWER at this file. smashtb runs it in two ways:
 
     opencode_reviewer.py start <label> <url> <sha>
     opencode_reviewer.py status <id>
 
-* `start` answers "skip <reason>" when the label is not one to review,
-  and otherwise "started <id>", then does the review before it exits.
-  It fetches the pull request and its diff with gh, gives them to opencode,
-  and writes opencode's answer, Markdown, to a file.
+* `start` answers "skip <reason>" when the label is not one to review, or the
+  pull request is not one of the repository reviewed, and otherwise
+  "started <id>", then does the review before it exits. It checks the pull
+  request out, with its base as the branch main, has opencode review it with
+  the agent in ~/dev/opencode-mono-clone/.opencode/agents/reviewer.md, and
+  writes opencode's answer, Markdown, to a file.
 * `status` answers "running", or "done <file>" once that file is written.
 
-opencode runs with a private server (--standalone), so that your opencode
-service and its sessions are left alone, and with an agent of its own that can
-read, search and list files, and run shell commands, such as git log or git
-blame, but only in a sandbox made with bubblewrap (bwrap): commands cannot
-write anywhere but in a /tmp of their own, which is thrown away, have no
-network, and do not see your home directory, but for the clone they run in, nor
-the .env files in it that git does not track. So the agent cannot change
-anything or post to GitHub. Without bwrap, it cannot run commands at all.
+opencode is asked to give each finding as a list item whose text starts, after
+the item's number or bullet and any checkbox, with a pointer to the code, in
+backticks, with lines as they are at the pull request's head:
+`code/src/foo/foo.ml:58`, or `code/src/foo/foo.ml:58-63`.
+
+The checkout borrows the objects of the clone in ~/dev/opencode-mono-clone, so
+that only what that clone lacks is fetched, with gh's credentials. It is removed
+once the review is over. The repository reviewed is the one that clone was
+made from, its remote origin on GitHub: to review another one, change CLONE
+below.
+
+Of the agent file, only the instructions are used, not the frontmatter, so the
+rules here apply: the agent can read, search and list files, and run shell
+commands, such as git diff, git log or grep, but only in a sandbox made with
+bubblewrap (bwrap), which must be installed. Commands cannot write anywhere but
+in a /tmp of their own, which is thrown away, have no network, and do not see
+your home directory, but for the checkout. So the agent cannot change anything
+or post to GitHub. opencode runs with a private server (--standalone), so that
+your opencode service and its sessions are left alone, and without the
+checkout's own opencode config, which the pull request could change.
 
 Environment, all optional:
 
   OPENCODE_REVIEWER_LABELS  the labels to review, separated by commas, case ignored,
                             e.g. review-P0,review-P1; all by default
-  OPENCODE_REVIEWER_REPOS   where clones of repositories are, as owner/repo=path
-                            separated by commas. opencode runs in the clone of
-                            the pull request's repository, at whatever commit
-                            is checked out, to read the code around the diff;
-                            without one, it only has the diff.
   OPENCODE_REVIEWER_MODEL   the model, as opencode's --model takes it; opencode's
                             default model otherwise
   OPENCODE_REVIEWER_DIR     where the reviews go, one directory each;
                             $XDG_STATE_HOME/smashtb/opencode-reviews by default
 
-Each review's directory holds the diff opencode was given, opencode's events and
-logs, and review.md, or error.txt when the review failed.
+Each review's directory holds opencode's events and logs, and review.md, or
+error.txt when the review failed; and the checkout, while the review runs.
 """
 
 import json
@@ -48,48 +58,61 @@ import subprocess
 import sys
 import time
 
+# A clone of the only repository reviewed, which is its remote origin on GitHub:
+# the agent is read there, and checkouts borrow its objects.
+CLONE = os.path.expanduser("~/dev/opencode-mono-clone")
+AGENT_FILE = os.path.join(CLONE, ".opencode", "agents", "reviewer.md")
+
 PR_URL = re.compile(r"https://github\.com/([^/]+)/([^/]+)/pull/([0-9]+)")
+# A remote on GitHub: https://github.com/o/r.git, git@github.com:o/r, ...
+GITHUB_REMOTE = re.compile(r"(?:https://|ssh://)?(?:[^@/]+@)?github\.com[:/]"
+                           r"([^/]+)/([^/]+?)(?:\.git)?/?")
 REVIEW_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 AGENT = "smashtb-reviewer"
-# Bytes of diff opencode is given at most. With a clone it can read the rest.
-DIFF_MAX = 400_000
 # Where commands find programs, in the sandbox, where your home is hidden.
 SANDBOX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-
-def permissions(shell):
-    """The agent's rules. They apply in order, the last that matches winning,
-    after opencode's own defaults: everything is denied, then reading, searching
-    and listing files are allowed, but for secrets, and with a sandbox, running
-    commands. opencode asks for "external_directory" before a command changes
-    to a directory out of the working directory: that stays denied."""
-    return [
-        {"action": "*", "resource": "*", "effect": "deny"},
-        {"action": "read", "resource": "*", "effect": "allow"},
-        {"action": "grep", "resource": "*", "effect": "allow"},
-        {"action": "glob", "resource": "*", "effect": "allow"},
-        {"action": "list", "resource": "*", "effect": "allow"},
-        {"action": "read", "resource": "*.env", "effect": "deny"},
-        {"action": "read", "resource": "*.env.*", "effect": "deny"},
-    ] + ([{"action": "shell", "resource": "*", "effect": "allow"}] if shell else [])
+# The agent's rules. They apply in order, the last that matches winning, after
+# opencode's own defaults: everything is denied, then reading, searching and
+# listing files and running commands are allowed, but reading secrets. opencode
+# asks for "external_directory" before a command changes to a directory out of
+# the working directory: that stays denied.
+PERMISSIONS = [
+    {"action": "*", "resource": "*", "effect": "deny"},
+    {"action": "read", "resource": "*", "effect": "allow"},
+    {"action": "grep", "resource": "*", "effect": "allow"},
+    {"action": "glob", "resource": "*", "effect": "allow"},
+    {"action": "list", "resource": "*", "effect": "allow"},
+    {"action": "shell", "resource": "*", "effect": "allow"},
+    {"action": "read", "resource": "*.env", "effect": "deny"},
+    {"action": "read", "resource": "*.env.*", "effect": "deny"},
+]
 
 PROMPT = """\
-Review GitHub pull request {ref}: "{title}", by {author}, which merges \
-{head} into {base}: {files} files changed, +{additions} -{deletions}.{draft} \
-Its diff is attached{cut}, and its description is at the end.{label}
+Review GitHub pull request {ref}: "{title}", by {author}.{draft} smashtb's \
+classifier labelled it {label}. Its description is at the end.
 
-{where}
+Your working directory is a git checkout of it, made for this review, without \
+jj: HEAD is the pull request's head, commit {head}, and the branch main is the \
+tip of its base branch on GitHub, {base}.
 
-{tools}
+You can run shell commands, but in a sandbox: nothing can be written but in \
+/tmp, there is no network, and of your home directory only the working \
+directory is there. So do not try to build, test or install anything.
 
-Write the review in Markdown, for someone who will read it next to the diff:
-- Start with a one-line verdict: approve, approve with nits, or changes needed.
-- Then the findings, most important first, each with its file and line, what \
-is wrong, why it matters, and a fix. Bugs, security holes, data loss and broken \
-compatibility come first; style comes last, if at all.
-- Do not describe or summarize the change: the reader has the diff. If you \
-found nothing, say so in one line.
-- Your answer is the review and nothing else: no preamble, no closing words.
+Your last message is the review, shown as Markdown next to the pull request: \
+put all of it there, and nothing else.
+
+Give each finding as an item of a list, whose text starts with a pointer to \
+the code it is about, in backticks, right after the item's number or bullet and \
+its checkbox, if it has one: the file's path from the root of the repository, a \
+colon, and the line in the file as it is at HEAD, such as \
+`code/src/foo/foo.ml:58`, or its first and last lines, such as \
+`code/src/foo/foo.ml:58-63`. The review may be parsed, to post each finding on \
+GitHub as a comment on the lines it points at. So give one pointer per item: a \
+finding about several places points at the main one, and names the others in \
+its text. Point at lines that the diff shows when you can, and at the closest \
+one when a finding is about no line in particular, such as a missing test.
 
 Description:
 
@@ -119,21 +142,10 @@ def reviews_dir():
     return os.path.join(state, "smashtb", "opencode-reviews")
 
 
-def clones():
-    """owner/repo, lower-cased -> the path of its clone."""
-    out = {}
-    for pair in os.environ.get("OPENCODE_REVIEWER_REPOS", "").split(","):
-        if not pair.strip():
-            continue
-        repo, sep, path = pair.partition("=")
-        if not sep or repo.count("/") != 1 or not path.strip():
-            fail("OPENCODE_REVIEWER_REPOS: %r is not owner/repo=path" % pair)
-        out[repo.strip().lower()] = os.path.abspath(os.path.expanduser(path.strip()))
-    return out
-
-
-def run(argv, cwd=None):
-    """What [argv] prints, or Failure with what went wrong."""
+def run(argv, cwd=None, what=None):
+    """What [argv] prints, or Failure with what went wrong, saying [what] was
+    run, or the start of [argv]."""
+    what = what or " ".join([os.path.basename(argv[0])] + argv[1:3])
     try:
         p = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True)
@@ -141,8 +153,7 @@ def run(argv, cwd=None):
         raise Failure("could not run %s: %s" % (argv[0], e.strerror or e))
     if p.returncode != 0:
         said = (p.stderr or p.stdout).strip().splitlines()
-        raise Failure("%s failed: %s" % (" ".join([os.path.basename(argv[0])] + argv[1:3]),
-                                         said[-1] if said else
+        raise Failure("%s failed: %s" % (what, said[-1] if said else
                                          "exit code %d" % p.returncode))
     return p.stdout
 
@@ -154,42 +165,67 @@ def write(path, text):
     os.replace(path + ".new", path)
 
 
-def env_files(root):
-    """The .env files under [root] that git does not track, which may hold
-    secrets. Tracked ones are left alone: they hold none, and emptying them would
-    show as a change. Outside of a git repository, there are none."""
+def instructions(agent):
+    """The instructions in an opencode agent file: what follows its frontmatter,
+    if it has one. opencode makes the agent's system prompt of them."""
+    lines = agent.splitlines(keepends=True)
+    if lines and lines[0].strip() == "---":
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                return "".join(lines[i + 1:]).strip()
+    return agent.strip()
+
+
+def reviewed_repo():
+    """owner/repo of the repository reviewed: the origin of CLONE."""
     try:
-        out = run(["git", "ls-files", "-z", "--others", "--",
-                   ":(glob)**/.env", ":(glob)**/.env.*"], cwd=root)
-    except Failure:
-        return []
-    found = [os.path.join(root, f) for f in out.split("\0") if f]
-    return [f for f in found if os.path.isfile(f) and not os.path.islink(f)]
+        origin = run(["git", "remote", "get-url", "origin"], cwd=CLONE).strip()
+    except Failure as e:
+        fail("cannot tell which repository %s is a clone of: %s" % (CLONE, e))
+    m = GITHUB_REMOTE.fullmatch(origin)
+    if not m:
+        fail("the origin of %s is not a repository on github.com: %s" % (CLONE, origin))
+    return "%s/%s" % m.groups()
 
 
-def sandbox_shell(d, workdir):
-    """A bash for opencode, that runs each command in a sandbox, or None without
-    bwrap. opencode runs commands as `$SHELL -c <command>`, so this is a script
-    named bash, which opencode reads as bash, that has bwrap run bash with:
-    everything read-only; a /tmp, /run and home directory of their own, empty, so
-    that sockets there, of ssh-agent, D-Bus or Docker, cannot be reached; the
-    working directory back, with its untracked .env files made unreadable; no
-    network; a process namespace of its own; nothing from the environment but
-    what is set here; and an end with its parent, as opencode runs commands in a
-    session of their own, which stopping the review's process group misses."""
-    bwrap = shutil.which("bwrap")
-    bash = shutil.which("bash", path=SANDBOX_PATH)
-    if bwrap is None or bash is None:
-        return None
+def check_out(d, gh, repo, number, base):
+    """Check the pull request out in d/checkout, at its head, with the tip of its
+    base as the branch main, as the agent reviews what HEAD has that main has
+    not. The checkout borrows CLONE's objects, so that only what CLONE lacks is
+    fetched, and gh gives git its credentials. Return the checkout, the objects
+    it borrows, and the commit checked out."""
+    checkout = os.path.join(d, "checkout")
+    objects = run(["git", "rev-parse", "--path-format=absolute", "--git-path", "objects"],
+                  cwd=CLONE).strip()
+    run(["git", "init", "--quiet", checkout])
+    write(os.path.join(checkout, ".git", "objects", "info", "alternates"), objects + "\n")
+    pull = "refs/pull/%s/head" % number
+    run(["git", "-c", "credential.helper=",
+         "-c", "credential.helper=!%s auth git-credential" % shlex.quote(gh),
+         "fetch", "--quiet", "--no-tags", "--update-head-ok", "https://github.com/" + repo,
+         "+refs/heads/%s:refs/heads/main" % base, "+%s:%s" % (pull, pull)],
+        cwd=checkout, what="fetching the pull request and %s from GitHub" % base)
+    run(["git", "checkout", "--quiet", "--detach", pull], cwd=checkout)
+    return checkout, objects, run(["git", "rev-parse", "HEAD"], cwd=checkout).strip()
+
+
+def sandbox_shell(d, bwrap, bash, workdir, objects):
+    """A bash for opencode, that runs each command in a sandbox. opencode runs
+    commands as `$SHELL -c <command>`, so this is a script named bash, which
+    opencode reads as bash, that has bwrap run bash with: everything read-only;
+    a /tmp, /run and home directory of their own, empty, so that sockets there,
+    of ssh-agent, D-Bus or Docker, cannot be reached; the working directory back,
+    and the git objects it borrows; no network; a process namespace of its own;
+    nothing from the environment but what is set here; and an end with its
+    parent, as opencode runs commands in a session of their own, which stopping
+    the review's process group misses."""
     home = os.path.expanduser("~")
     argv = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
             "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", home,
-            "--ro-bind", workdir, workdir]
-    for f in env_files(workdir):
-        argv += ["--ro-bind", "/dev/null", f]
-    argv += ["--unshare-all", "--die-with-parent", "--clearenv",
-             "--setenv", "PATH", SANDBOX_PATH, "--setenv", "HOME", home,
-             "--setenv", "TERM", "dumb"]
+            "--ro-bind", objects, objects, "--ro-bind", workdir, workdir,
+            "--unshare-all", "--die-with-parent", "--clearenv",
+            "--setenv", "PATH", SANDBOX_PATH, "--setenv", "HOME", home,
+            "--setenv", "TERM", "dumb"]
     for name in ("LANG", "LC_ALL"):
         if os.environ.get(name):
             argv += ["--setenv", name, os.environ[name]]
@@ -212,11 +248,18 @@ def start(label, url, sha):
     if labels and label.casefold() not in [s.casefold() for s in labels]:
         print("skip %s is not one of %s" % (label, ", ".join(labels)))
         return
+    reviewed = reviewed_repo()
+    if ("%s/%s" % (owner, repo)).lower() != reviewed.lower():
+        print("skip only pull requests of %s are reviewed" % reviewed)
+        return
     opencode = shutil.which("opencode") or fail("opencode is not in PATH")
     gh = shutil.which("gh") or fail("gh is not in PATH")
-    clone = clones().get(("%s/%s" % (owner, repo)).lower())
-    if clone is not None and not os.path.isdir(clone):
-        fail("the clone of %s/%s, %s, is not a directory" % (owner, repo, clone))
+    bwrap = (shutil.which("bwrap")
+             or fail("bwrap is not in PATH, so the agent's commands cannot be sandboxed"))
+    bash = shutil.which("bash", path=SANDBOX_PATH) or fail("bash is not in " + SANDBOX_PATH)
+    if not os.path.isfile(AGENT_FILE):
+        fail("there is no reviewer agent at " + AGENT_FILE)
+    sweep()
     review_id = "%s-%s-%s-%s-%s" % (owner, repo, number, sha[:7],
                                     time.strftime("%Y%m%dT%H%M%S"))
     d = os.path.join(reviews_dir(), review_id)
@@ -227,98 +270,62 @@ def start(label, url, sha):
     }, indent=1))
     print("started " + review_id, flush=True)
     try:
-        review(d, gh, opencode, owner, repo, number, url, sha, label, clone)
+        review(d, gh, opencode, bwrap, bash, owner, repo, number, url, sha, label)
     except Exception as e:
         why = str(e) if isinstance(e, Failure) else "%s: %s" % (type(e).__name__, e)
         write(os.path.join(d, "error.txt"), why + "\n")
         fail(why)
+    finally:
+        shutil.rmtree(os.path.join(d, "checkout"), ignore_errors=True)
 
 
-def review(d, gh, opencode, owner, repo, number, url, sha, label, clone):
+def review(d, gh, opencode, bwrap, bash, owner, repo, number, url, sha, label):
     ref = "%s/%s#%s" % (owner, repo, number)
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
     tell("fetching %s with gh" % ref)
     pr = json.loads(run([gh, "pr", "view", url, "--json",
-                         "title,body,author,baseRefName,headRefName,headRefOid,"
-                         "isDraft,additions,deletions,changedFiles"]))
-    diff = run([gh, "pr", "diff", url])
-    size = len(diff.encode("utf-8"))
-    cut = ""
-    if size > DIFF_MAX:
-        diff = diff.encode("utf-8")[:DIFF_MAX].decode("utf-8", "ignore")
-        diff = diff[:diff.rfind("\n") + 1]
-        cut = " (cut short: it is %d bytes, of which you have the first %d)" % (size, DIFF_MAX)
-    diff_path = os.path.join(d, "pr.diff")
-    write(diff_path, diff)
-
-    if clone is None:
-        # Somewhere with nothing to read.
-        workdir = os.path.join(d, "empty")
-        os.makedirs(workdir)
-        where = ("You have no checkout of %s/%s: review from the diff alone."
-                 % (owner, repo))
-    else:
-        workdir = clone
-        try:
-            at = "at commit %s" % run(["git", "rev-parse", "--short", "HEAD"], cwd=clone).strip()
-        except Failure:
-            at = "at some commit"
-        where = ("Your working directory is a clone of %s/%s, checked out %s, which "
-                 "is not necessarily the pull request's base. Read, search and list "
-                 "files there to understand the code the diff touches." % (owner, repo, at))
-    shell = sandbox_shell(d, workdir)
-    if shell is None:
-        tell("bwrap or bash is not installed: opencode will not run commands")
-        tools = ("You can only read files. You cannot run commands, change files or "
-                 "reach the network: do not try.")
-    else:
-        tools = ("You can also run shell commands, for example git log, git blame or "
-                 "git show to see the history of the code the diff touches. They run "
-                 "in a sandbox: nothing can be written but in /tmp, there is no "
-                 "network, and the home directory is hidden but for the working "
-                 "directory. So do not try to build, test or install anything.")
+                         "title,body,author,baseRefName,isDraft"]))
+    with open(AGENT_FILE, encoding="utf-8") as f:
+        system = instructions(f.read())
+    tell("checking %s out" % ref)
+    checkout, objects, head = check_out(d, gh, "%s/%s" % (owner, repo), number,
+                                        pr["baseRefName"])
+    shell = sandbox_shell(d, bwrap, bash, checkout, objects)
     prompt = PROMPT.format(
         ref=ref, title=pr["title"], author=(pr.get("author") or {}).get("login", "?"),
-        head=pr["headRefName"], base=pr["baseRefName"], files=pr["changedFiles"],
-        additions=pr["additions"], deletions=pr["deletions"],
         draft=" It is a draft." if pr.get("isDraft") else "",
-        cut=cut,
-        label=" smashtb's classifier labelled it %s." % label,
-        where=where,
-        tools=tools,
+        label=label, head=head[:10], base=pr["baseRefName"],
         body=pr.get("body", "").strip() or "(none)",
     )
 
     cmd = [opencode, "run", "--standalone", "--archived", "--agent", AGENT,
-           "--format", "json", "--title", "smashtb review of " + ref,
-           "--file", diff_path]
+           "--format", "json", "--title", "smashtb review of " + ref]
     model = os.environ.get("OPENCODE_REVIEWER_MODEL")
     if model:
         cmd += ["--model", model]
     cmd.append(prompt)
-    config = {"agents": {AGENT: {
-        "description": "Reviews a pull request for smashtb, without changing anything",
+    # This config comes last, so its shell wins over yours.
+    config = {"shell": shell, "agents": {AGENT: {
+        "description": "Reviews a pull request for smashtb, as " + AGENT_FILE + " says",
         "mode": "primary",
         "hidden": True,
-        "permissions": permissions(shell),
+        "system": system,
+        "permissions": PERMISSIONS,
     }}}
-    env = dict(os.environ)
-    if shell is not None:
-        # This config comes last, so its shell wins over yours and the clone's.
-        config["shell"] = shell
-        env["SHELL"] = shell
-    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
-    tell("asking opencode to review %s, in %s" % (ref, workdir))
-    texts, cost = ask_opencode(cmd, workdir, env, d)
+    # The checkout's own config is left out, as the pull request could change it.
+    env = dict(os.environ, SHELL=shell, OPENCODE_CONFIG_CONTENT=json.dumps(config),
+               OPENCODE_DISABLE_PROJECT_CONFIG="1")
+    tell("asking opencode to review %s, in %s" % (ref, checkout))
+    texts, cost = ask_opencode(cmd, checkout, env, d)
     if not texts:
         raise Failure("opencode gave no review; see %s" % d)
 
     moved = ""
-    if pr["headRefOid"] != sha:
+    if head != sha:
         moved = ("> This reviews commit %s: the pull request moved on to it from %s "
-                 "since smashtb asked.\n\n" % (pr["headRefOid"][:7], sha[:7]))
+                 "since smashtb asked.\n\n" % (head[:7], sha[:7]))
     path = os.path.join(d, "review.md")
-    write(path, "<!-- opencode's review of %s at %s -->\n\n%s%s\n"
-          % (url, pr["headRefOid"], moved, texts))
+    write(path, "<!-- opencode's review of %s at %s -->\n\n%s%s\n" % (url, head, moved, texts))
     tell("review of %s written to %s, for $%.4f" % (ref, path, cost))
 
 
@@ -354,7 +361,7 @@ def ask_opencode(cmd, workdir, env, d):
             elif kind == "error":
                 errors.append(error_message(e.get("error") or e))
             elif kind == "tool_use":
-                # Say what it reads or looks for: {"path": ...}, {"pattern": ...}.
+                # Say what it reads, looks for or runs: {"path": ...}, {"command": ...}.
                 state = part.get("state") or {}
                 args = state.get("input") or {}
                 what = (" ".join(v for v in args.values() if isinstance(v, str))
@@ -398,6 +405,33 @@ def alive(pid):
     return True
 
 
+def review_pid(d):
+    """The process of the review in [d], from its meta.json."""
+    with open(os.path.join(d, "meta.json"), encoding="utf-8") as f:
+        return json.load(f)["pid"]
+
+
+def sweep():
+    """Remove the checkouts left by reviews that are over: smashtb stops a review
+    that runs for too long before it can remove its own."""
+    root = reviews_dir()
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return
+    for name in names:
+        checkout = os.path.join(root, name, "checkout")
+        if not os.path.isdir(checkout):
+            continue
+        try:
+            pid = review_pid(os.path.join(root, name))
+        except (OSError, ValueError, KeyError):
+            continue
+        if not alive(pid):
+            tell("removing the checkout of %s, which is over" % name)
+            shutil.rmtree(checkout, ignore_errors=True)
+
+
 def status(review_id):
     if not REVIEW_ID.fullmatch(review_id):
         fail("not a review: %r" % review_id)
@@ -414,8 +448,7 @@ def status(review_id):
     except FileNotFoundError:
         pass
     try:
-        with open(os.path.join(d, "meta.json"), encoding="utf-8") as f:
-            pid = json.load(f)["pid"]
+        pid = review_pid(d)
     except (OSError, ValueError, KeyError) as e:
         fail("cannot read %s/meta.json: %s" % (d, e))
     if not alive(pid):
