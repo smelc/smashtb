@@ -1,10 +1,4 @@
-(* Calls to the server run.sh starts, which serves the page and does on its
-   behalf what a browser cannot: call Slack's Web API, run the classifier.
-
-   Every answer is JSON with an "ok" field; when it is false, "error" says
-   why. The custom header is what keeps other web sites out: they cannot set it
-   on a request to localhost without a CORS preflight, and run.sh answers none.
-*)
+(* See local_server.mli. *)
 
 open Brr
 open Brr_io
@@ -12,8 +6,6 @@ module J = Jread
 
 let return = Task.return
 
-(* [post path params] posts [params], form-encoded, to [path], and is the
-   answer when it says "ok". *)
 let post path params : Jv.t Task.t =
   let headers =
     Fetch.Headers.of_assoc
@@ -47,20 +39,13 @@ let post path params : Jv.t Task.t =
               else Fut.return (Error (J.str ~default:"unknown error" j "error"))
           ))
 
-(* A boolean run.sh writes into config.js; [false] when it is absent, as in a
-   page served without it. *)
 let flag name =
   let v = Jv.get Jv.global name in
   (not (Jv.is_none v)) && Jv.to_bool v
 
-(* {1 Taking turns}
+(* {1 Taking turns} *)
 
-   Browsers open about six connections to a server at once, and run.sh's
-   live-reload stream already holds one for good. The requests that can take a
-   while, running the classifier or starting a review, are kept to three at
-   once between them, which leaves the rest for Slack and for everything
-   quick. *)
-
+(* Slow requests going at once, at most, as local_server.mli says. *)
 let at_once = 3
 
 (* A request waiting for its turn: given what to call once it is over, it
@@ -85,9 +70,6 @@ let rec next () =
       next ()
   | _ -> ()
 
-(* [in_turn ~wanted f] is [f ()], once fewer than [at_once] slow requests are
-   going, first come first served. [wanted] is asked when the turn comes: if
-   it says [false], [f] is not called, and the result is an error. *)
 let in_turn ~wanted (f : unit -> 'a Task.t) : 'a Task.t =
   let result, set = Fut.create () in
   let job over =

@@ -1,0 +1,7 @@
+; The AI reviewer, as the page sees it: asking run.sh to review a pull request,
+; and what it says of the review. It runs in the browser only, like the server
+; library it uses.
+
+(library
+ (name reviewer)
+ (libraries brr server))

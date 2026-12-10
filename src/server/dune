@@ -1,0 +1,8 @@
+; The page's plumbing to the server run.sh starts: requests to it, taken in
+; turn, and the helpers they share. It runs in the browser only, so it has no
+; native tests. Unwrapped, so that its modules keep their names.
+
+(library
+ (name server)
+ (wrapped false)
+ (libraries brr))
