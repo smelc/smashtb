@@ -1386,7 +1386,8 @@ let () =
                (plural n "pull request" "pull requests")
                channel)
     in
-    Notify.show ~title:("#" ^ channel)
+    (* The ball tells smashtb's notifications apart from others. *)
+    Notify.show ~title:("🎾 #" ^ channel)
       ~body:(author ^ ": " ^ Smashtb.Slack_text.excerpt 240 text)
       ~tag:m.channel ~on_click:show_here
   in
