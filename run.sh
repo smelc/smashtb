@@ -81,7 +81,7 @@ dune build
 rm -rf _site
 mkdir -p _site
 cp web/index.html web/style.css web/favicon.svg _site/
-cp _build/default/src/main.bc.js _site/smashtb.js
+cp _build/default/src/main/main.bc.js _site/smashtb.js
 
 # Slack is optional, and needs both tokens: the user token reads as you, the
 # app-level one opens the Socket Mode connection. Neither goes into config.js:
@@ -219,7 +219,7 @@ last = base + tries - 1
 # Built file -> name under _site. config.js is deliberately absent: it holds the
 # token and is written once, by run.sh.
 SOURCES = [
-    ("_build/default/src/main.bc.js", "smashtb.js"),
+    ("_build/default/src/main/main.bc.js", "smashtb.js"),
     ("web/index.html", "index.html"),
     ("web/style.css", "style.css"),
     ("web/favicon.svg", "favicon.svg"),
