@@ -111,6 +111,66 @@ and the label is what it prints on its standard output.
 The page cannot run programs, so the server started by `run.sh` runs it,
 for requests from its own page only, as it does for the Slack calls below.
 
+## AI reviews (optional)
+
+Point `SMASHTB_REVIEWER` at a program of your own, and smashtb asks it to
+review each open pull request it loads, then shows the review to the right of
+its card. It needs the classifier above: the reviewer is given its label.
+
+```
+export SMASHTB_REVIEWER=/path/to/review
+./run.sh
+```
+
+smashtb runs the program in two ways. Its first line of output is its answer,
+and any exit code but 0 is a failure, shown on the card:
+
+```
+review start review-P1 https://github.com/org/repo/pull/4083 <head commit>
+    skip <reason>      no review, and the card says No AI review
+    started <id>       the review is under way
+review status <id>
+    running
+    done <file>        the review is ready, as Markdown in <file>
+```
+
+- `start` may exit as soon as it has answered, the review going on elsewhere,
+  or go on running and do the review itself. smashtb asks `status` every ten
+  seconds until it says `done`. A relative `<file>` is taken from where
+  `run.sh` was started, like a relative `SMASHTB_REVIEWER`.
+- Each pull request is reviewed once. One the reviewer skipped, or that failed
+  to start, is asked about again the next time it is loaded. **Review again**
+  starts a new review at the pull request's current head commit; if that one
+  does not start, the old review stays. A review of an older commit says so.
+- `SMASHTB_REVIEWER_TTL`, in minutes, 10 by default, bounds a review. One not
+  done by then fails, and everything `start` runs is stopped, including what it
+  left running in the background: politely, then 10 seconds later not. `start`
+  and `status` must each answer within two minutes.
+- Stopping `run.sh` stops the reviews it runs, which fail. A review running
+  elsewhere goes on, and is asked about again once `run.sh` is back.
+- The reviews are kept in `~/.local/state/smashtb/reviews.json` (under
+  `$XDG_STATE_HOME` when it is set), so they outlive `run.sh`. Closed and
+  merged pull requests are never sent for review, but a review they already
+  have is shown.
+- Click the *AI reviewed* badge, or **Hide**, to hide or show the review. It is
+  read from its file each time the pull request is loaded. Raw HTML in it is
+  dropped, and images are shown as links, so a review loads nothing.
+
+`examples/opencode_reviewer.py` is such a reviewer, asking
+[opencode](https://opencode.ai) for the review. It gives opencode the pull
+request's description and diff, fetched with `gh`, and an agent that can read
+files and run commands such as `git log`. Commands run in a
+[bubblewrap](https://github.com/containers/bubblewrap) sandbox, with no network
+and nothing writable, so the agent cannot post or change anything; without
+`bwrap`, it only reads files. The comment at its top lists its settings, such
+as the labels to review and where your clones are:
+
+```
+export SMASHTB_REVIEWER=examples/opencode_reviewer.py
+export OPENCODE_REVIEWER_LABELS=review-P0,review-P1
+export OPENCODE_REVIEWER_REPOS=org/repo=$HOME/src/repo
+```
+
 ## Slack (optional)
 
 smashtb can listen to Slack over Socket Mode. The `slack` badge in the top

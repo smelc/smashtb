@@ -1,6 +1,7 @@
 (* Unit tests for the parts that do not need a browser: pull request URL
-   recognition, unified-diff parsing, Slack's message markup and the
-   classifier's labels and their colours.  Run with `dune test`. *)
+   recognition, unified-diff parsing, Slack's message markup, the classifier's
+   labels and their colours, and the AI reviews' Markdown.  Run with
+   `dune test`. *)
 
 open Smashtb
 
@@ -374,6 +375,45 @@ let () =
         ("--label-s", "66");
         ("--label-l", "54");
       ]);
+
+  (* AI reviews, rendered from untrusted Markdown. *)
+  let html name md ~has ~lacks =
+    let out = Review_md.to_html md in
+    let contains sub =
+      let n = String.length sub and m = String.length out in
+      let rec go i = i + n <= m && (String.sub out i n = sub || go (i + 1)) in
+      go 0
+    in
+    List.iter
+      (fun s ->
+        check (Printf.sprintf "%s: has %S in %S" name s out) (contains s))
+      has;
+    List.iter
+      (fun s ->
+        check
+          (Printf.sprintf "%s: lacks %S in %S" name s out)
+          (not (contains s)))
+      lacks
+  in
+  html "markdown" "# Verdict\n\n**Approve**, with `nits`."
+    ~has:[ "<h1>Verdict</h1>"; "<strong>Approve</strong>"; "<code>nits</code>" ]
+    ~lacks:[];
+  html "text is escaped" "a < b & c" ~has:[ "a &lt; b &amp; c" ]
+    ~lacks:[ "a < b" ];
+  html "raw html is dropped" "<script>alert(1)</script>\n\nhi <b>there</b>"
+    ~has:[ "hi " ]
+    ~lacks:[ "<script"; "alert"; "<b>" ];
+  html "code links lose their address" "[click](javascript:alert(1))"
+    ~has:[ ">click</a>" ] ~lacks:[ "javascript" ];
+  html "images become links" "![pixel](https://example.com/p.png)"
+    ~has:[ "<a href=\"https://example.com/p.png\">pixel</a>" ]
+    ~lacks:[ "<img" ];
+  html "tables" "| file | note |\n|---|---|\n| a.ml | fine |"
+    ~has:[ "<table>"; "<td>a.ml</td>" ]
+    ~lacks:[];
+  html "task lists and strikethrough" "- [x] done\n- ~~gone~~"
+    ~has:[ "checked"; "<del>gone</del>" ]
+    ~lacks:[];
 
   if !failures = 0 then print_endline "all tests passed"
   else begin

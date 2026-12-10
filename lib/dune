@@ -1,4 +1,5 @@
 ; Logic with no browser dependency, so that it can be unit-tested natively.
 
 (library
- (name smashtb))
+ (name smashtb)
+ (libraries cmarkit))

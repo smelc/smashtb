@@ -522,6 +522,77 @@ details[open] > summary > .chev { transform: rotate(90deg); }
 .l-hunk .ln, .l-hunk .mk { background: var(--hunk-bg); }
 .l-meta { color: var(--fg-mut); font-style: italic; }
 
+/* ---------- AI reviews ---------- */
+
+/* A card, and its review to its right once done. The pane sticks below the
+   page's header while its card scrolls by, and scrolls on its own. */
+.pr-row { display: flex; align-items: flex-start; gap: 12px; }
+.pr-row > .pr { flex: 1 1 auto; min-width: 0; }
+
+.review-badge { display: inline-flex; align-items: baseline; gap: 6px; }
+.b-review { white-space: nowrap; }
+.b-ai { color: var(--ok); border-color: var(--ok); cursor: pointer; }
+.b-quiet { border-style: dashed; }
+
+.review-pane {
+  flex: 0 0 clamp(320px, 40%, 760px);
+  position: sticky;
+  top: calc(var(--top-h, 0px) + 8px);
+  max-height: calc(100vh - var(--top-h, 0px) - 16px);
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.rp-head {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+.rp-title { font-weight: 600; }
+.rp-meta { flex: 1 1 auto; color: var(--fg-mut); font-size: 12px; }
+.rp-older { color: #9a6700; }
+.rp-path {
+  padding: 4px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-mut);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+.rp-body { padding: 4px 16px 14px; font-size: 13.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.rp-note { padding: 10px 0; color: var(--fg-mut); }
+.rp-error { padding: 10px 0; color: var(--danger); }
+
+/* The review itself, rendered from Markdown. */
+.md h1, .md h2, .md h3, .md h4 { margin: 18px 0 8px; line-height: 1.25; }
+.md h1 { font-size: 19px; }
+.md h2 { font-size: 16px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.md h3 { font-size: 14.5px; }
+.md h4 { font-size: 13.5px; }
+.md p, .md ul, .md ol, .md pre, .md table, .md blockquote { margin: 8px 0; }
+.md ul, .md ol { padding-left: 22px; }
+.md li + li { margin-top: 2px; }
+.md code { padding: 1px 4px; border-radius: 4px; background: var(--bg-sunk); font-family: var(--mono); font-size: 12px; }
+.md pre { padding: 10px 12px; border-radius: 6px; background: var(--bg-soft); overflow-x: auto; }
+.md pre code { padding: 0; background: none; }
+.md blockquote { padding: 0 12px; border-left: 3px solid var(--line); color: var(--fg-mut); }
+.md table { border-collapse: collapse; display: block; overflow-x: auto; }
+.md th, .md td { padding: 4px 10px; border: 1px solid var(--line); }
+.md th { background: var(--bg-soft); text-align: left; }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
+
+/* Too narrow for both side by side: the review goes below its card. */
+@media (max-width: 1100px) {
+  .pr-row { flex-direction: column; align-items: stretch; }
+  .review-pane { position: static; flex: none; max-height: 70vh; }
+}
+
 /* ---------- Slack settings page ---------- */
 
 /* The page replaces everything else while the address ends in #slack. */

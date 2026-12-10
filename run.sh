@@ -13,9 +13,15 @@
 # pull request whose address it is given, https://github.com/owner/repo/pull/12.
 # The server runs it for the page. SMASHTB_PR_TRUE_LABEL_COLORS=1 shows a label
 # named like one of the repository's labels on GitHub in that label's colour.
+#
+# SMASHTB_REVIEWER, optional, names a program that starts an AI review of a
+# pull request given its label, and later says where the review is, as a
+# Markdown file the page shows. SMASHTB_REVIEWER_TTL is how many minutes a
+# review may take before it is stopped, 10 by default. See the README.
 set -euo pipefail
 # Where we were started from: a relative SMASHTB_PR_CLASSIFIER means from
 # there, and the classifier runs there, like any command typed in that shell.
+# The same goes for SMASHTB_REVIEWER.
 INVOKED_FROM="$PWD"
 cd "$(dirname "$0")"
 
@@ -91,20 +97,28 @@ else
   fi
 fi
 
-# The pull request classifier is optional too. The page cannot run programs,
-# so the server below runs it, and the page only learns whether there is one.
-# A bare name is looked up in PATH; anything with a slash is a path.
-CLASSIFIER=""
-if [ -n "${SMASHTB_PR_CLASSIFIER:-}" ]; then
-  case "$SMASHTB_PR_CLASSIFIER" in
-    /*) candidate="$SMASHTB_PR_CLASSIFIER" ;;
-    */*) candidate="$INVOKED_FROM/$SMASHTB_PR_CLASSIFIER" ;;
-    *) candidate="$(type -P -- "$SMASHTB_PR_CLASSIFIER" || true)" ;;
+# The program [$1] names, as an absolute path without any ../ on the way, as it
+# is shown at startup; nothing when that is not an executable file. A bare name
+# is looked up in PATH; anything with a slash is a path, from where run.sh was
+# started when it is relative.
+resolve_program() {
+  local candidate
+  case "$1" in
+    /*) candidate="$1" ;;
+    */*) candidate="$INVOKED_FROM/$1" ;;
+    *) candidate="$(type -P -- "$1" || true)" ;;
   esac
   if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ]; then
-    # Absolute, and without any ../ on the way, as it is shown at startup.
-    CLASSIFIER="$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate")"
-  else
+    echo "$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate")"
+  fi
+}
+
+# The pull request classifier is optional too. The page cannot run programs,
+# so the server below runs it, and the page only learns whether there is one.
+CLASSIFIER=""
+if [ -n "${SMASHTB_PR_CLASSIFIER:-}" ]; then
+  CLASSIFIER="$(resolve_program "$SMASHTB_PR_CLASSIFIER")"
+  if [ -z "$CLASSIFIER" ]; then
     echo "SMASHTB_PR_CLASSIFIER=$SMASHTB_PR_CLASSIFIER is not an executable file;" >&2
     echo "pull requests will not be labelled." >&2
   fi
@@ -127,20 +141,57 @@ if [ "$TRUE_COLORS_ON" = true ] && [ "$CLASSIFIER_ON" = false ]; then
   echo "SMASHTB_PR_TRUE_LABEL_COLORS=1 does nothing without a classifier." >&2
 fi
 
+# The AI reviewer is optional as well, and run by the server like the
+# classifier. It is given the classifier's label, so without a classifier no
+# review can start; the ones already done are still shown.
+REVIEWER=""
+if [ -n "${SMASHTB_REVIEWER:-}" ]; then
+  REVIEWER="$(resolve_program "$SMASHTB_REVIEWER")"
+  if [ -z "$REVIEWER" ]; then
+    echo "SMASHTB_REVIEWER=$SMASHTB_REVIEWER is not an executable file;" >&2
+    echo "pull requests will not be reviewed." >&2
+  elif [ "$CLASSIFIER_ON" = false ]; then
+    echo "SMASHTB_REVIEWER cannot start reviews without a classifier: it is given its label." >&2
+  fi
+fi
+if [ -n "$REVIEWER" ]; then REVIEWER_ON=true; else REVIEWER_ON=false; fi
+
+# How many minutes a review may take: past that, the server stops it.
+case "${SMASHTB_REVIEWER_TTL:-}" in
+  '') REVIEWER_TTL=10 ;;
+  [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9])
+    REVIEWER_TTL="$SMASHTB_REVIEWER_TTL"
+    ;;
+  *)
+    REVIEWER_TTL=10
+    echo "SMASHTB_REVIEWER_TTL=$SMASHTB_REVIEWER_TTL is not a number of minutes from 1 to 9999;" >&2
+    echo "reviews are stopped after $REVIEWER_TTL minutes." >&2
+    ;;
+esac
+if [ -n "${SMASHTB_REVIEWER_TTL:-}" ] && [ "$REVIEWER_ON" = false ]; then
+  echo "SMASHTB_REVIEWER_TTL does nothing without SMASHTB_REVIEWER." >&2
+fi
+
 # JSON-encode the token so quotes and backslashes cannot break out of the string.
 GITHUB_TOKEN="${GITHUB_TOKEN:-}" SLACK_ON="$SLACK_ON" CLASSIFIER_ON="$CLASSIFIER_ON" \
-  TRUE_COLORS_ON="$TRUE_COLORS_ON" python3 - > _site/config.js <<'TOKEN_PY'
+  TRUE_COLORS_ON="$TRUE_COLORS_ON" REVIEWER_ON="$REVIEWER_ON" \
+  python3 - > _site/config.js <<'TOKEN_PY'
 import json, os
 print("window.SMASHTB_GITHUB_TOKEN = %s;" % json.dumps(os.environ.get("GITHUB_TOKEN", "")))
 print("window.SMASHTB_SLACK = %s;" % os.environ["SLACK_ON"])
 print("window.SMASHTB_PR_CLASSIFIER = %s;" % os.environ["CLASSIFIER_ON"])
 print("window.SMASHTB_PR_TRUE_LABEL_COLORS = %s;" % os.environ["TRUE_COLORS_ON"])
+print("window.SMASHTB_REVIEWER = %s;" % os.environ["REVIEWER_ON"])
 TOKEN_PY
 chmod 600 _site/config.js
 
-# The server gets the classifier as found above: an absolute path, or nothing
-# when there is none it can run.
+# The server gets the classifier and the reviewer as found above: an absolute
+# path, or nothing when there is none it can run. It keeps the reviews it
+# started in the file below, so that they outlive it.
 export SMASHTB_PR_CLASSIFIER="$CLASSIFIER"
+export SMASHTB_REVIEWER="$REVIEWER"
+export SMASHTB_REVIEWER_TTL="$REVIEWER_TTL"
+export SMASHTB_REVIEWS_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/smashtb/reviews.json"
 export SMASHTB_INVOKED_FROM="$INVOKED_FROM"
 
 # Bind inside python rather than probing ports from the shell first: claiming
@@ -151,6 +202,7 @@ import errno
 import http.server
 import json
 import os
+import queue
 import re
 import signal
 import subprocess
@@ -194,21 +246,58 @@ SLACK_METHODS = {
 }
 
 # The program that labels a pull request, given its address; "" when there is
-# none. It runs in the directory run.sh was started from.
+# none. It runs in the directory run.sh was started from, as the reviewer does.
 CLASSIFIER = os.environ.get("SMASHTB_PR_CLASSIFIER", "")
-# The only argument the classifier is ever given: a pull request's page on
-# github.com, with the owner, repository and number captured. Starting with
-# https:, it cannot pass for one of the classifier's options either. The names
-# allow what GitHub does: letters, digits and - in an owner, and . _ too in a
-# repository.
+# The only address the classifier and the reviewer are ever given: a pull
+# request's page on github.com, with the owner, repository and number
+# captured. Starting with https:, it cannot pass for one of their options
+# either. The names allow what GitHub does: letters, digits and - in an owner,
+# and . _ too in a repository.
 PR_URL = re.compile(
     r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/pull/([1-9][0-9]{0,9})"
 )
-CLASSIFIER_CWD = os.environ.get("SMASHTB_INVOKED_FROM") or os.getcwd()
-CLASSIFIER_TIMEOUT = 120  # seconds
-# The classifiers running now, so that stopping the server stops them too.
-classifiers = set()
-classifiers_lock = threading.Lock()
+PROGRAM_CWD = os.environ.get("SMASHTB_INVOKED_FROM") or os.getcwd()
+# How long the classifier, and each answer of the reviewer, may take.
+ANSWER_TIMEOUT = 120  # seconds
+# The programs running now for a request, so that stopping the server stops
+# them too. The reviews' own processes are in review_procs, below.
+children = set()
+children_lock = threading.Lock()
+
+# The program that starts AI reviews, see Handler.review; "" when there is
+# none. REVIEWER_TTL bounds how long a review may take, in seconds.
+REVIEWER = os.environ.get("SMASHTB_REVIEWER", "")
+REVIEWER_TTL = 60 * int(os.environ.get("SMASHTB_REVIEWER_TTL") or "10")
+REVIEWS_FILE = os.environ.get("SMASHTB_REVIEWS_FILE", "")
+CHECK_EVERY = 10  # seconds between two `status` questions about one review
+# A pull request's head commit, which the reviewer is told; 64 digits in a
+# repository that uses SHA-256.
+SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+MARKDOWN_MAX = 2 * 1024 * 1024  # bytes of a review the page is sent at most
+
+# Pull request address, lower-cased -> its review, a dict:
+#   state     "starting" until `start` says it reviews, then "running", then
+#             "done" or "failed"
+#   url, sha, label    what it was started for
+#   started   when, in seconds since the epoch
+#   id        what the reviewer calls it, once running
+#   link      the absolute path of the review's Markdown file, once done
+#   error     why it failed, once failed
+#   finished  when it ended, once done or failed
+# Keys starting with _ are for the server alone, never saved or sent. A pull
+# request the reviewer chose not to review has no entry, so that the next load
+# asks again. Everything but "starting" entries is saved in REVIEWS_FILE.
+reviews = {}
+# The `start` processes of reviews, each a dict: key, the pull request's;
+# proc; started; and told, whether it was told to stop. One is kept until its
+# whole process group is gone, as whatever it left running in the background
+# is stopped too once it has run for longer than REVIEWER_TTL.
+review_procs = []
+# Keys of the reviews a `status` is being asked about right now.
+checking = set()
+reviews_lock = threading.Lock()
+# Set once the server is going down, when the reviews still running fail.
+stopping = False
 
 RELOAD_JS = b"""<script>
 (function () {
@@ -289,29 +378,51 @@ def kill_group(proc, sig):
         pass  # already gone
 
 
-def run_classifier(url, short):
-    """Run the classifier on the pull request at [url], a match of PR_URL,
-    [short] being its owner/repo#12 form, for the terminal. Returns (True,
-    what it printed) when it succeeds, else (False, why)."""
-    name = os.path.basename(CLASSIFIER)
+def spawn(argv):
+    """Start [argv] in the directory run.sh was started from, with pipes for
+    its output, or raise OSError."""
+    return subprocess.Popen(
+        argv,
+        cwd=PROGRAM_CWD,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        # A process group of its own, so that whatever it starts in turn can be
+        # stopped along with it.
+        start_new_session=True,
+    )
+
+
+def exit_failure(name, code, said):
+    """Why [name] failed, given its exit [code], not 0, and the last thing it
+    [said] that is not blank: that is usually what went wrong."""
+    if code < 0:
+        how = "was stopped by signal %d" % -code
+    else:
+        how = "exited with code %d" % code
+    return "%s %s%s" % (name, how, ": " + said if said else "")
+
+
+def last_line(data):
+    lines = [s.strip() for s in data.decode("utf-8", "replace").splitlines()]
+    return next((s for s in reversed(lines) if s), "")
+
+
+def run_program(argv, short, who, timeout, name=None):
+    """Run [argv] to its end, for the pull request whose owner/repo#12 form is
+    [short], and [who] runs it in the terminal's words; [name] is what it is
+    called in an error, its file name by default. Returns (True, what it
+    printed) when it succeeds, else (False, why)."""
+    name = name or os.path.basename(argv[0])
     try:
-        proc = subprocess.Popen(
-            [CLASSIFIER, url],
-            cwd=CLASSIFIER_CWD,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            # A process group of its own, so that whatever it starts in turn
-            # can be stopped along with it.
-            start_new_session=True,
-        )
+        proc = spawn(argv)
     except OSError as e:
-        return False, "could not run %s: %s" % (CLASSIFIER, e.strerror or e)
-    with classifiers_lock:
-        classifiers.add(proc)
+        return False, "could not run %s: %s" % (argv[0], e.strerror or e)
+    with children_lock:
+        children.add(proc)
     try:
         try:
-            out, err = proc.communicate(timeout=CLASSIFIER_TIMEOUT)
+            out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             kill_group(proc, signal.SIGKILL)
             try:
@@ -319,29 +430,291 @@ def run_classifier(url, short):
             except subprocess.TimeoutExpired:
                 # Something it started left its group and holds the pipes.
                 out, err = b"", b""
-            log_classifier(short, err)
-            return False, "%s gave no answer within %d s" % (name, CLASSIFIER_TIMEOUT)
+            log_lines(who, short, err)
+            return False, "%s gave no answer within %d s" % (name, timeout)
     finally:
-        with classifiers_lock:
-            classifiers.discard(proc)
+        with children_lock:
+            children.discard(proc)
     if proc.returncode != 0:
-        log_classifier(short, err)
-        if proc.returncode < 0:
-            how = "was stopped by signal %d" % -proc.returncode
-        else:
-            how = "exited with code %d" % proc.returncode
-        # Its last words are usually what went wrong; all of them go to the
-        # terminal.
-        lines = [s.strip() for s in (err or out).decode("utf-8", "replace").splitlines()]
-        last = next((s for s in reversed(lines) if s), "")
-        return False, "%s %s%s" % (name, how, ": " + last if last else "")
+        # All its words go to the terminal; the last ones to the page.
+        log_lines(who, short, err)
+        return False, exit_failure(name, proc.returncode, last_line(err or out))
     return True, out.decode("utf-8", "replace")
 
 
-def log_classifier(short, err):
-    """Print what a failing classifier said on its standard error."""
-    for line in err.decode("utf-8", "replace").splitlines():
-        print("classifier %s | %s" % (short, line), flush=True)
+def log_lines(who, short, data):
+    """Print what [who] said, as bytes, a line at a time."""
+    for line in data.decode("utf-8", "replace").splitlines():
+        print("%s %s | %s" % (who, short, line), flush=True)
+
+
+# {1 AI reviews}
+#
+# The reviewer is run in two ways:
+#   reviewer start <label> <url> <sha>  prints "skip <reason>" or "started <id>"
+#   reviewer status <id>                prints "running" or "done <file>"
+# Its first line of output is its answer. `start` may go on running after it,
+# doing the review itself: it is stopped once the review has taken longer than
+# REVIEWER_TTL, as is every process it started. Any exit but 0 is a failure.
+
+
+def short_of(url):
+    m = PR_URL.fullmatch(url)
+    return "%s/%s#%s" % m.groups() if m else url
+
+
+def public(r):
+    """What the page is told of review [r]."""
+    out = {k: v for k, v in r.items() if not k.startswith("_")}
+    out["deadline"] = r["started"] + REVIEWER_TTL
+    return out
+
+
+def fail(r, why):
+    """Mark review [r] as failed. Called with reviews_lock held."""
+    r.update(state="failed", error=why, finished=time.time())
+
+
+def stop_review_procs(key):
+    """Stop what the reviews of [key] run, if anything. Called with
+    reviews_lock held."""
+    for p in review_procs:
+        if p["key"] == key:
+            kill_group(p["proc"], signal.SIGTERM)
+
+
+def group_gone(proc):
+    """Whether [proc] and everything in its process group has exited."""
+    if proc.poll() is None:
+        return False
+    try:
+        os.killpg(proc.pid, 0)
+    except OSError:
+        return True
+    return False
+
+
+def load_reviews():
+    """Read back the reviews saved by an earlier run."""
+    try:
+        with open(REVIEWS_FILE, encoding="utf-8") as f:
+            saved = json.load(f)["reviews"]
+        if not isinstance(saved, dict):
+            raise ValueError("no reviews in it")
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print("could not read the reviews in %s (%s); it is kept as %s.bad"
+              % (REVIEWS_FILE, e, REVIEWS_FILE), flush=True)
+        try:
+            os.replace(REVIEWS_FILE, REVIEWS_FILE + ".bad")
+        except OSError:
+            pass
+        return
+    for key, r in saved.items():
+        if (isinstance(r, dict) and r.get("state") in ("running", "done", "failed")
+                and isinstance(r.get("started"), (int, float))
+                and isinstance(r.get("url"), str)
+                and (r["state"] != "running" or isinstance(r.get("id"), str))):
+            reviews[key] = r
+
+
+def save_reviews():
+    """Write the reviews to REVIEWS_FILE. Called with reviews_lock held."""
+    saved = {
+        k: {f: v for f, v in r.items() if not f.startswith("_")}
+        for k, r in reviews.items()
+        if r["state"] != "starting"
+    }
+    tmp = REVIEWS_FILE + ".new"
+    try:
+        os.makedirs(os.path.dirname(REVIEWS_FILE), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "reviews": saved}, f, indent=1)
+        os.replace(tmp, REVIEWS_FILE)
+    except OSError as e:
+        print("could not save the reviews in %s: %s" % (REVIEWS_FILE, e), flush=True)
+
+
+def start_review(key, url, sha, label):
+    """Run the reviewer's `start` on a pull request until it answers. Returns
+    ("started", id, (proc, err)), the process going on in the background and
+    err being what watch_start needs of its standard error; or ("skip",
+    reason, None); or ("error", why, None)."""
+    short = short_of(url)
+    name = os.path.basename(REVIEWER) + " start"
+    try:
+        proc = spawn([REVIEWER, "start", label, url, sha])
+    except OSError as e:
+        return "error", "could not run %s: %s" % (REVIEWER, e.strerror or e), None
+    with reviews_lock:
+        review_procs.append({"key": key, "proc": proc, "started": time.time(), "told": False})
+    # Everything it says goes to the terminal as it says it, but for its
+    # answer, which goes to [answers]; the last line on its standard error is
+    # kept, to say why it failed.
+    answers = queue.Queue()
+    err_tail = [b""]
+
+    def read_out():
+        first = True
+        for line in proc.stdout:
+            if first:
+                answers.put(line)
+                first = False
+            else:
+                log_lines("reviewer", short, line)
+        if first:
+            answers.put(None)
+
+    def read_err():
+        for line in proc.stderr:
+            log_lines("reviewer", short, line)
+            if line.strip():
+                err_tail[0] = line
+
+    threading.Thread(target=read_out, daemon=True).start()
+    err_reader = threading.Thread(target=read_err, daemon=True)
+    err_reader.start()
+
+    def give_up(why):
+        kill_group(proc, signal.SIGKILL)
+        return "error", why, None
+
+    def exit_code():
+        """Its exit code, given ten seconds to exit; None if it did not."""
+        try:
+            return proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            return None
+
+    timeout = min(ANSWER_TIMEOUT, REVIEWER_TTL)
+    try:
+        line = answers.get(timeout=timeout)
+    except queue.Empty:
+        return give_up("%s gave no answer within %d s" % (name, timeout))
+    if line is None:
+        # It closed its output without a word: once it is over, say why.
+        code = exit_code()
+        if code is None:
+            return give_up("%s closed its output without an answer" % name)
+        if code != 0:
+            return "error", exit_failure(name, code, last_line(err_tail[0])), None
+        return "error", "%s printed nothing" % name, None
+    answer = line.decode("utf-8", "replace").strip()
+    word, _, rest = answer.partition(" ")
+    rest = rest.strip()
+    if word == "started" and rest:
+        return "started", rest, (proc, (err_reader, err_tail))
+    if word == "skip":
+        # There is nothing left for it to do.
+        code = exit_code()
+        if code is None:
+            return give_up("%s said skip, but went on running" % name)
+        if code != 0:
+            return "error", exit_failure(name, code, last_line(err_tail[0])), None
+        return "skip", rest, None
+    return give_up("%s answered %r, not skip or started" % (name, answer[:200]))
+
+
+def watch_start(key, proc, err):
+    """Wait for the `start` process of a running review to exit. Exiting with 0
+    may mean the review is done, so its status is asked at once; any other exit
+    fails the review, unless it is over already."""
+    code = proc.wait()
+    err_reader, err_tail = err
+    # Its last words, unless something it started still holds its stderr.
+    err_reader.join(timeout=1)
+    with reviews_lock:
+        r = reviews.get(key)
+        if stopping or r is None or r.get("_proc") is not proc or r["state"] != "running":
+            return
+        if code == 0:
+            r["_next_check"] = 0
+        else:
+            fail(r, exit_failure(os.path.basename(REVIEWER) + " start", code,
+                                 last_line(err_tail[0])))
+            save_reviews()
+
+
+def review_file(link):
+    """The absolute path of the file [link] names, a path or a file:// URL, or
+    None when it names none. A relative path is from where run.sh was started."""
+    if link.startswith("file://"):
+        link = urllib.parse.unquote(link[len("file://"):])
+    elif "://" in link:
+        return None
+    if not link:
+        return None
+    return os.path.normpath(os.path.join(PROGRAM_CWD, os.path.expanduser(link)))
+
+
+def check_review(key, r):
+    """Ask the reviewer about running review [r], and take in its answer."""
+    left = r["started"] + REVIEWER_TTL - time.time()
+    timeout = max(1, min(ANSWER_TIMEOUT, int(left) + 1))
+    name = os.path.basename(REVIEWER) + " status"
+    ok, said = run_program([REVIEWER, "status", r["id"]], short_of(r["url"]),
+                           "reviewer", timeout, name)
+    with reviews_lock:
+        checking.discard(key)
+        # It may have failed or been started again in the meantime.
+        if reviews.get(key) is not r or r["state"] != "running":
+            return
+        if not ok:
+            fail(r, said)
+        else:
+            answer = said.strip().split("\n", 1)[0].strip()
+            word, _, rest = answer.partition(" ")
+            if answer == "running":
+                r["_next_check"] = time.time() + CHECK_EVERY
+                return
+            if word == "done":
+                path = review_file(rest.strip())
+                if path is None:
+                    fail(r, "%s said done, but names no file: %r" % (name, answer[:200]))
+                elif not os.path.isfile(path):
+                    fail(r, "%s said done, but %s is not a file" % (name, path))
+                else:
+                    r.update(state="done", link=path, finished=time.time())
+            else:
+                fail(r, "%s answered %r, not running or done" % (name, answer[:200]))
+        if r["state"] == "failed":
+            stop_review_procs(key)
+        save_reviews()
+
+
+def review_watchdog():
+    """Fail the reviews that take too long, stop the processes of reviews that
+    ran longer than REVIEWER_TTL, and ask about the running ones in turn."""
+    while True:
+        time.sleep(1)
+        now = time.time()
+        due = []
+        with reviews_lock:
+            changed = False
+            for key, r in reviews.items():
+                if r["state"] != "running":
+                    continue
+                if now >= r["started"] + REVIEWER_TTL:
+                    minutes = REVIEWER_TTL // 60
+                    fail(r, "not done within %d %s, $SMASHTB_REVIEWER_TTL"
+                         % (minutes, "minute" if minutes == 1 else "minutes"))
+                    changed = True
+                elif key not in checking and now >= r.get("_next_check", 0):
+                    checking.add(key)
+                    due.append((key, r))
+            # Asked nicely first, then not: ten seconds to tidy up.
+            review_procs[:] = [p for p in review_procs if not group_gone(p["proc"])]
+            for p in review_procs:
+                if now >= p["started"] + REVIEWER_TTL + 10:
+                    kill_group(p["proc"], signal.SIGKILL)
+                elif now >= p["started"] + REVIEWER_TTL and not p["told"]:
+                    kill_group(p["proc"], signal.SIGTERM)
+                    p["told"] = True
+            if changed:
+                save_reviews()
+        for key, r in due:
+            threading.Thread(target=check_review, args=(key, r), daemon=True).start()
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -351,6 +724,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         if "__reload" not in self.path:
             super().log_message(fmt, *args)
+
+    def log_request(self, code="-", size="-"):
+        # The page asks after a running review every few seconds: a line each
+        # time would bury everything else.
+        if not getattr(self, "quiet", False):
+            super().log_request(code, size)
 
     def end_headers(self):
         # Without this the browser serves the old bundle from cache after a
@@ -384,6 +763,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self.send_error(404)
         elif path == "/classify":
             self.classify(body)
+        elif path == "/review":
+            self.review(body)
+        elif path == "/review/markdown":
+            self.review_markdown(body)
         else:
             self.send_error(404)
 
@@ -439,11 +822,111 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             msg = "not a pull request on github.com: %r" % url
             self.send_json(400, json.dumps({"ok": False, "error": msg}).encode())
             return
-        ok, said = run_classifier(url, "%s/%s#%s" % m.groups())
+        ok, said = run_program([CLASSIFIER, url], short_of(url), "classifier", ANSWER_TIMEOUT)
         if ok:
             self.send_json(200, json.dumps({"ok": True, "output": said}).encode())
         else:
             self.send_json(502, json.dumps({"ok": False, "error": said}).encode())
+
+    def bad_request(self, msg):
+        self.send_json(400, json.dumps({"ok": False, "error": msg}).encode())
+
+    def review(self, body):
+        """The review of the pull request at the address in [body], form
+        encoded. Given its label and head commit too, starts one if there is
+        none yet; with again=1 as well, starts a new one even if there is.
+        Answers {"ok": true, "review": the review or null, "note": null or
+        {"kind": "skip" or "error", "text": why it did not start}}. A new
+        review is only answered once `start` has, so a request can take as
+        long as ANSWER_TIMEOUT."""
+        if not REVIEWER:
+            self.send_json(200, b'{"ok": false, "error": "no reviewer is set"}')
+            return
+        fields = urllib.parse.parse_qs(body.decode("utf-8", "replace"))
+        url = fields.get("url", [""])[0]
+        label = fields.get("label", [""])[0]
+        sha = fields.get("sha", [""])[0]
+        again = fields.get("again", [""])[0] == "1"
+        if not PR_URL.fullmatch(url):
+            self.bad_request("not a pull request on github.com: %r" % url)
+            return
+        if label or again:
+            # Both go on the reviewer's command line.
+            if not label or len(label) > 200 or not label.isprintable() or label.startswith("-"):
+                self.bad_request("not a label the reviewer can be given: %r" % label)
+                return
+            if not SHA.fullmatch(sha):
+                self.bad_request("not a commit: %r" % sha)
+                return
+        else:
+            self.quiet = True
+        key = url.lower()
+
+        def answer(r, note=None):
+            self.send_json(200, json.dumps({
+                "ok": True,
+                "review": public(r) if r is not None else None,
+                "note": note,
+            }).encode())
+
+        with reviews_lock:
+            prev = reviews.get(key)
+            known = prev is not None and (not again or prev["state"] in ("starting", "running"))
+            if known or not label:
+                now = prev and dict(prev)
+            else:
+                reviews[key] = r = {"state": "starting", "url": url, "sha": sha,
+                                    "label": label, "started": time.time()}
+                # What the review it replaces left running is of no use any more.
+                stop_review_procs(key)
+        if known or not label:
+            answer(now)
+            return
+        outcome, said, started = start_review(key, url, sha, label)
+        with reviews_lock:
+            if outcome == "started":
+                r.update(state="running", id=said, _proc=started[0],
+                         _next_check=time.time() + CHECK_EVERY)
+                save_reviews()
+                now, note = dict(r), None
+            else:
+                # Nothing started, so nothing to remember: the review it was to
+                # replace, if any, stays.
+                if prev is None:
+                    reviews.pop(key, None)
+                else:
+                    reviews[key] = prev
+                now, note = prev and dict(prev), {"kind": outcome, "text": said}
+        if outcome == "started":
+            threading.Thread(target=watch_start, args=(key, *started), daemon=True).start()
+        answer(now, note)
+
+    def review_markdown(self, body):
+        """The Markdown of the finished review of the pull request at the
+        address in [body], form encoded, read afresh from its file."""
+        fields = urllib.parse.parse_qs(body.decode("utf-8", "replace"))
+        url = fields.get("url", [""])[0]
+        with reviews_lock:
+            r = reviews.get(url.lower())
+            link = r.get("link") if r is not None and r["state"] == "done" else None
+        if link is None:
+            self.bad_request("no finished review of %s" % url)
+            return
+        try:
+            with open(link, "rb") as f:
+                data = f.read(MARKDOWN_MAX + 1)
+        except OSError as e:
+            msg = "could not read %s: %s" % (link, e.strerror or e)
+            self.send_json(502, json.dumps({"ok": False, "error": msg}).encode())
+            return
+        if len(data) > MARKDOWN_MAX:
+            msg = "%s is over %d MiB" % (link, MARKDOWN_MAX // (1024 * 1024))
+            self.send_json(502, json.dumps({"ok": False, "error": msg}).encode())
+            return
+        self.send_json(200, json.dumps({
+            "ok": True,
+            "markdown": data.decode("utf-8", "replace"),
+        }).encode())
 
     def send_json(self, status, data):
         try:
@@ -535,10 +1018,17 @@ signal.signal(signal.SIGHUP, stop)
 url = "http://localhost:%d/" % port
 print("smashtb serving on %s  (Ctrl-C to stop)" % url)
 if CLASSIFIER:
-    print("labelling pull requests with %s, run in %s" % (CLASSIFIER, CLASSIFIER_CWD))
+    print("labelling pull requests with %s, run in %s" % (CLASSIFIER, PROGRAM_CWD))
     # The same test as run.sh's, which told the page.
     if os.environ.get("SMASHTB_PR_TRUE_LABEL_COLORS") == "1":
         print("labels named like a repository's labels take their colours on GitHub")
+if REVIEWER:
+    load_reviews()
+    minutes = REVIEWER_TTL // 60
+    print("reviewing pull requests with %s, run in %s; a review is stopped after %d %s"
+          % (REVIEWER, PROGRAM_CWD, minutes, "minute" if minutes == 1 else "minutes"))
+    print("reviews are kept in %s" % REVIEWS_FILE)
+    threading.Thread(target=review_watchdog, daemon=True).start()
 print("watching for edits; the browser reloads itself after each rebuild", flush=True)
 
 # dune's output goes through a pipe rather than straight to the terminal. On a
@@ -569,8 +1059,32 @@ try:
 except KeyboardInterrupt:
     print()
 finally:
-    with classifiers_lock:
-        for proc in list(classifiers):
+    # Free the port first, so that run.sh can be started again on it at once.
+    httpd.server_close()
+    # A review this server runs cannot outlive it: nothing would stop it once
+    # it took too long. One that runs elsewhere goes on, and is asked about
+    # again next time.
+    with reviews_lock:
+        stopping = True
+        changed = False
+        for p in review_procs:
+            r = reviews.get(p["key"])
+            if r is not None and r.get("_proc") is p["proc"] and r["state"] == "running" \
+                    and not group_gone(p["proc"]):
+                fail(r, "smashtb was stopped while the review was running")
+                changed = True
+            kill_group(p["proc"], signal.SIGTERM)
+        if changed:
+            save_reviews()
+        # Then not so nicely, as nothing will be left to stop them.
+        deadline = time.time() + 3
+        while time.time() < deadline and not all(group_gone(p["proc"]) for p in review_procs):
+            time.sleep(0.1)
+        for p in review_procs:
+            if not group_gone(p["proc"]):
+                kill_group(p["proc"], signal.SIGKILL)
+    with children_lock:
+        for proc in list(children):
             kill_group(proc, signal.SIGTERM)
     dune.terminate()
     try:

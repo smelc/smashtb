@@ -95,6 +95,7 @@ type pr = {
   html_url : string;
   base : string;
   head : string;
+  head_sha : string;
   default_branch : string;
       (** the repository's default branch: a pull request whose [base] is that
           branch lands directly rather than onto another one *)
@@ -173,6 +174,7 @@ let fetch_pr ~token (r : pr_ref) : pr Task.t =
         (match J.str_opt j "html_url" with Some u -> u | None -> ref_url r);
       base = J.str (Jv.get j "base") "ref";
       head = J.str (Jv.get j "head") "ref";
+      head_sha = J.str (Jv.get j "head") "sha";
       default_branch = J.str_path j [ "base"; "repo"; "default_branch" ];
       additions = J.int j "additions";
       deletions = J.int j "deletions";

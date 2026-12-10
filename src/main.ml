@@ -434,6 +434,7 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
   let n = List.length pr.files in
   let error_box = El.div ~at:[ cls "error hidden" ] [] in
   let card = details ~at:[ cls "pr"; attr "open" "" ] [] in
+  let review = Review_view.make ~card pr in
 
   let set_all_files b =
     List.iter
@@ -537,8 +538,10 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
      only called once the card is on the page: the classifier is skipped for a
      card that is not, by the time its turn comes. *)
   let label_el = El.span ~at:[ cls "badge b-label hidden" ] [] in
+  (* The label, then the AI review, which needs it. *)
   let classify () =
-    if Classifier.configured () then begin
+    if not (Classifier.configured ()) then review.start None
+    else begin
       let show ~style ~tip text =
         El.set_children label_el [ txt text ];
         El.set_at (Jstr.v "class")
@@ -620,11 +623,14 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
       Fut.await
         (Classifier.classify ~wanted:(fun () -> on_page card) pr.html_url)
         (function
-          | Ok (Some label) -> (
-              match labels with
+          | Ok (Some label) ->
+              (match labels with
               | None -> plain label
-              | Some labels -> Fut.await labels (show_label label))
-          | Ok None -> El.set_class (Jstr.v "hidden") true label_el
+              | Some labels -> Fut.await labels (show_label label));
+              review.start (Some label)
+          | Ok None ->
+              El.set_class (Jstr.v "hidden") true label_el;
+              review.start None
           | Error e ->
               show ~style:"b-warn"
                 ~tip:
@@ -632,7 +638,8 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
                      "$SMASHTB_PR_CLASSIFIER could not label %s: %s"
                      (Gh.ref_to_string pr.pr_ref)
                      e)
-                "classifier failed")
+                "classifier failed";
+              review.start None)
     end
   in
   let head =
@@ -655,7 +662,7 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
                    ]
                  [ txt (Gh.ref_to_string pr.pr_ref) ]
               :: El.span ~at:[ cls "pr-title" ] [ txt pr.title ]
-              :: (badges @ [ label_el ]));
+              :: (badges @ [ label_el; review.badge ]));
             El.div
               ~at:[ cls "pr-line2" ]
               [
@@ -683,7 +690,8 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
   in
   El.set_children card
     [ head; El.div ~at:[ cls "pr-body" ] [ error_box; files_block ] ];
-  (card, set_parent, classify)
+  (* The review, once done, to the right of the card. *)
+  (El.div ~at:[ cls "pr-row" ] [ card; review.pane ], set_parent, classify)
 
 (* {1 Shell} *)
 
@@ -1005,13 +1013,14 @@ let () =
             settled ();
             on_api (Ok ());
             if listed () then begin
-              let card, set_parent, classify =
+              let row, set_parent, classify =
                 render_pr ~token ~on_api ~on_gone:forget ~repo_labels pr
               in
-              El.set_children slot.el [ card ];
-              (* Now, rather than in [render_pr]: a card the classifier gets
-                 to must be on the page, or its turn is skipped. A reload
-                 replaces the card, which skips the old one's turn too. *)
+              El.set_children slot.el [ row ];
+              (* Now, rather than in [render_pr]: a card the classifier or
+                 the reviewer gets to must be on the page, or its turn is
+                 skipped. A reload replaces the card, which skips the old
+                 one's turn too. *)
               classify ();
               loaded :=
                 Urls.add key

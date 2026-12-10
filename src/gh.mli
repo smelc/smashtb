@@ -47,6 +47,7 @@ type pr = {
   html_url : string;
   base : string;  (** the branch it merges into *)
   head : string;  (** the branch it carries *)
+  head_sha : string;  (** the commit at the tip of [head] *)
   default_branch : string;
       (** the repository's default branch: a pull request whose [base] is that
           branch lands directly rather than onto another one *)
