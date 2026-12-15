@@ -163,7 +163,7 @@ a:hover { text-decoration: underline; }
 .compose > .input { flex: 1 1 auto; min-width: 0; width: auto; }
 
 .history-col {
-  flex: 0 0 320px;
+  flex: 0 0 40%;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -183,25 +183,36 @@ a:hover { text-decoration: underline; }
 }
 .hist-title { flex: 1 1 auto; color: var(--fg-mut); font-size: 12px; }
 
+/* Two columns, the dates and the rest, which every entry shares through a
+   subgrid: the dates take the widest one's width, whatever the browser's
+   language makes of them. */
 .history {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  /* Rows as tall as their entry: the entries clip their overflow, which would
+     let a short column squash them rather than scroll. */
+  grid-auto-rows: max-content;
+  align-content: start;
+  column-gap: 8px;
+  row-gap: 4px;
   padding-right: 2px;
 }
 
 .hist-empty {
+  grid-column: 1 / -1;
   padding: 10px 2px;
   color: var(--fg-mut);
   font-size: 12px;
 }
 
 .entry {
-  flex: none;
-  display: block;
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: baseline;
   width: 100%;
   text-align: left;
   padding: 4px 9px;
@@ -236,6 +247,12 @@ a:hover { text-decoration: underline; }
 }
 
 .entry-src { color: var(--fg-mut); font-size: 11.5px; }
+.entry-date {
+  color: var(--fg-mut);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .entry-icon { display: inline-block; margin-right: 5px; vertical-align: -2px; }
 
 /* Narrow windows: the history drops below the input instead of squeezing it. */

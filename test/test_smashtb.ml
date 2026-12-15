@@ -1,6 +1,7 @@
 (* Unit tests for the parts that do not need a browser: pull request URL
    recognition, unified-diff parsing, Slack's message markup, the classifier's
-   labels and their colours, and the AI reviews' Markdown.  Run with
+   labels and their colours, the AI reviews' Markdown, and how far back the
+   history's dates are.  Run with
    `dune test`. *)
 
 open Smashtb
@@ -414,6 +415,49 @@ let () =
   html "task lists and strikethrough" "- [x] done\n- ~~gone~~"
     ~has:[ "checked"; "<del>gone</del>" ]
     ~lacks:[];
+
+  (* How far back a day is: across month, year and leap-day boundaries. *)
+  let recency name ~today d expected =
+    let day (year, month, day) = { Recency.year; month; day } in
+    check name (Recency.of_day ~today:(day today) (day d) = expected)
+  in
+  recency "same day" ~today:(2026, 12, 15) (2026, 12, 15) Recency.Today;
+  recency "yesterday" ~today:(2026, 12, 15) (2026, 12, 14) Recency.Past_week;
+  recency "six days ago" ~today:(2026, 12, 15) (2026, 12, 9) Recency.Past_week;
+  recency "seven days ago" ~today:(2026, 12, 15) (2026, 12, 8) Recency.This_year;
+  recency "week across a month" ~today:(2026, 3, 2) (2026, 2, 25)
+    Recency.Past_week;
+  recency "leap day counts" ~today:(2028, 3, 2) (2028, 2, 24) Recency.This_year;
+  recency "no leap day" ~today:(2027, 3, 2) (2027, 2, 24) Recency.Past_week;
+  recency "week across a year" ~today:(2027, 1, 2) (2026, 12, 28)
+    Recency.Past_week;
+  recency "last year" ~today:(2027, 1, 2) (2026, 12, 20) Recency.Other_year;
+  recency "tomorrow" ~today:(2026, 12, 15) (2026, 12, 16) Recency.This_year;
+  recency "next year" ~today:(2026, 12, 31) (2027, 1, 1) Recency.Other_year;
+  recency "same day, years apart" ~today:(2026, 12, 15) (2025, 12, 15)
+    Recency.Other_year;
+
+  (* The message a Slack address points at, for history entries saved before
+     they kept their date. *)
+  let ts name link expected =
+    let got = Slack_text.ts_of_permalink link in
+    check
+      (Printf.sprintf "%s: %S -> %s" name link
+         (Option.value got ~default:"none"))
+      (got = expected)
+  in
+  let workspace = "https://acme.slack.com/" in
+  ts "message"
+    (Slack_text.permalink ~workspace ~channel:"C1" ~ts:"1702650000.123456"
+       ~thread_ts:None)
+    (Some "1702650000.123456");
+  ts "reply in a thread"
+    (Slack_text.permalink ~workspace ~channel:"C1" ~ts:"1702650000.123456"
+       ~thread_ts:(Some "1702649000.000100"))
+    (Some "1702650000.123456");
+  ts "empty" "" None;
+  ts "not a message" "https://acme.slack.com/archives/C1" None;
+  ts "not digits" "https://acme.slack.com/archives/C1/pabc" None;
 
   if !failures = 0 then print_endline "all tests passed"
   else begin

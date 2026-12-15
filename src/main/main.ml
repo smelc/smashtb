@@ -38,7 +38,50 @@ type entry = {
           the entry *)
   refs : Gh.pr_ref list;  (** what was extracted from it *)
   slack : slack_origin option;
+  received : float option;
+      (** when the Slack message was sent, or when the paste was last loaded, in
+          milliseconds since the epoch; [None] for a paste saved before entries
+          kept a date *)
 }
+
+(* {2 Dates} *)
+
+(* Milliseconds since the epoch, now. *)
+let now_ms () = Jv.to_float (Jv.call (Jv.get Jv.global "Date") "now" [||])
+
+(* A Slack timestamp, such as 1702650000.123456, in milliseconds. *)
+let slack_ms ts = Option.map (fun s -> s *. 1000.) (float_of_string_opt ts)
+let js_date ms = Jv.new' (Jv.get Jv.global "Date") [| Jv.of_float ms |]
+
+let local_day d : Smashtb.Recency.day =
+  let get m = Jv.to_int (Jv.call d m [||]) in
+  { year = get "getFullYear"; month = get "getMonth" + 1; day = get "getDate" }
+
+let today () = local_day (js_date (now_ms ()))
+
+(* [d] as the browser writes dates where it runs, [opts] picking the parts,
+   like the app's other dates. *)
+let locale_string d opts =
+  let opts = Array.map (fun (k, v) -> (k, Jv.of_string v)) opts in
+  Jv.to_string (Jv.call d "toLocaleString" [| Jv.undefined; Jv.obj opts |])
+
+(* An entry's date, as short as its age allows: 14:32 today, Mon 14:32 in the
+   past week, 3 Dec earlier, 3 Dec 2025 in another year (in British English;
+   the order, names and clock follow the browser's language). *)
+let short_date ~today ms =
+  let d = js_date ms in
+  let time = [| ("hour", "2-digit"); ("minute", "2-digit") |] in
+  let day = [| ("day", "numeric"); ("month", "short") |] in
+  locale_string d
+    (match Smashtb.Recency.of_day ~today (local_day d) with
+    | Today -> time
+    | Past_week -> Array.append [| ("weekday", "short") |] time
+    | This_year -> day
+    | Other_year -> Array.append day [| ("year", "numeric") |])
+
+(* In full, for a hover: Tuesday 15 December 2026 at 14:32. *)
+let long_date ms =
+  locale_string (js_date ms) [| ("dateStyle", "full"); ("timeStyle", "short") |]
 
 let entry_to_jv e =
   Jv.obj
@@ -55,12 +98,25 @@ let entry_to_jv e =
                 ("author", Jv.of_string o.author);
                 ("link", Jv.of_string o.link);
               |] );
+      ( "received",
+        match e.received with None -> Jv.null | Some ms -> Jv.of_float ms );
     |]
 
 let entry_of_jv j =
   let str v = if Jv.is_none v then "" else Jstr.to_string (Jv.to_jstr v) in
   let refs = Jv.get j "refs" in
   let slack = Jv.get j "slack" in
+  let received = Jv.get j "received" in
+  let slack =
+    if Jv.is_none slack then None
+    else
+      Some
+        {
+          channel = str (Jv.get slack "channel");
+          author = str (Jv.get slack "author");
+          link = str (Jv.get slack "link");
+        }
+  in
   {
     source = str (Jv.get j "source");
     refs =
@@ -69,15 +125,14 @@ let entry_of_jv j =
          List.filter_map
            (fun v -> Gh.parse_ref (str v))
            (Jv.to_list Fun.id refs));
-    slack =
-      (if Jv.is_none slack then None
+    slack;
+    received =
+      (if not (Jv.is_none received) then Some (Jv.to_float received)
        else
-         Some
-           {
-             channel = str (Jv.get slack "channel");
-             author = str (Jv.get slack "author");
-             link = str (Jv.get slack "link");
-           });
+         (* Saved before entries kept a date: a Slack message's is in its
+            address. *)
+         Option.bind slack (fun o ->
+             Option.bind (Smashtb.Slack_text.ts_of_permalink o.link) slack_ms));
   }
 
 (* An entry's text must load its pull requests, since a click puts the text
@@ -1056,7 +1111,11 @@ let () =
 
   (* What clicking an entry does; set once the buttons exist, below. *)
   let replay = ref (fun (_ : entry) -> ()) in
+  (* The day the dates were written for: they change at midnight. *)
+  let rendered_on = ref (today ()) in
   let rec render_history () =
+    let today = today () in
+    rendered_on := today;
     let entry_el e =
       let chips =
         List.map
@@ -1090,14 +1149,30 @@ let () =
             Printf.sprintf "%s\n\nIn #%s, from %s:\n%s" what o.channel o.author
               (Smashtb.Slack_text.excerpt 400 e.source)
       in
+      (* Empty when there is no date, so the rest still lines up. *)
+      let date =
+        match e.received with
+        | None -> El.span ~at:[ cls "entry-date" ] []
+        | Some ms ->
+            let what = if e.slack = None then "Loaded" else "Received" in
+            El.span
+              ~at:
+                [
+                  cls "entry-date";
+                  At.title (Jstr.v (what ^ " " ^ long_date ms));
+                ]
+              [ txt (short_date ~today ms) ]
+      in
       (* The whole row is the button: the column is too narrow to spare width
          for a separate target. Everything sits on one line, cut off at the
          edge rather than wrapping, so every entry is the same height and the
-         list stays scannable; the hover names the pull requests instead. *)
+         list stays scannable; the hover names the pull requests instead. The
+         dates make a column of their own, as wide as the widest. *)
       let el =
         El.button
           ~at:[ cls "entry"; attr "type" "button"; At.title (Jstr.v hover) ]
           [
+            date;
             El.span
               ~at:[ cls "entry-line" ]
               (icon @ chips @ [ El.span ~at:[ cls "entry-src" ] [ txt src ] ]);
@@ -1146,11 +1221,16 @@ let () =
       List.partition (fun e -> urls e.refs = urls refs) !history
     in
     (* The text of a Slack message, loaded again from the history, is still
-       that message: it keeps its icon and its link. *)
-    let slack =
-      List.find_map (fun e -> if e.source = source then e.slack else None) same
+       that message: it keeps its icon, its link and its date. A paste is dated
+       by its last load, which is what the order of the list follows. *)
+    let slack, received =
+      match
+        List.find_opt (fun e -> e.source = source && e.slack <> None) same
+      with
+      | Some e -> (e.slack, e.received)
+      | None -> (None, Some (now_ms ()))
     in
-    history := { source; refs; slack } :: kept;
+    history := { source; refs; slack; received } :: kept;
     history := keep_recent !history;
     save_history !history;
     render_history ()
@@ -1302,6 +1382,11 @@ let () =
     (Ev.listen Ev.hashchange (fun _ -> route ()) (Window.as_target G.window));
   route ();
   render_history ();
+  (* A page left open past midnight: "14:32" was today's, it needs its
+     weekday now. *)
+  ignore
+    (G.set_interval ~ms:60_000 (fun () ->
+         if today () <> !rendered_on then render_history ()));
 
   if token = "" then begin
     set_token_state (Broken no_token_msg);
@@ -1355,7 +1440,14 @@ let () =
       | _ -> ""
     in
     let refs = Gh.extract_refs m.text in
-    let entry = { source; refs; slack = Some { channel; author; link } } in
+    let entry =
+      {
+        source;
+        refs;
+        slack = Some { channel; author; link };
+        received = Some (Option.value (slack_ms m.ts) ~default:(now_ms ()));
+      }
+    in
     history :=
       entry
       :: List.filter

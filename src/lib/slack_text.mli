@@ -41,3 +41,8 @@ val permalink :
     gives it ([https://name.slack.com/], with or without the final slash). A
     reply in a thread ([thread_ts] set and different from [ts]) opens in its
     thread. *)
+
+val ts_of_permalink : string -> string option
+(** [ts_of_permalink link] is the message [link] points at, as {!permalink}
+    writes it: [Some ts] for any address [permalink] makes, [None] for one that
+    names no message. *)
