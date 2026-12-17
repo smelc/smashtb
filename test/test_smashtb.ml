@@ -1,7 +1,7 @@
 (* Unit tests for the parts that do not need a browser: pull request URL
    recognition, unified-diff parsing, Slack's message markup, the classifier's
-   labels and their colours, the AI reviews' Markdown, and how far back the
-   history's dates are.  Run with
+   labels and their colours, the AI reviews' Markdown, how far back the
+   history's dates are, and catching up with Slack.  Run with
    `dune test`. *)
 
 open Smashtb
@@ -440,24 +440,84 @@ let () =
   (* The message a Slack address points at, for history entries saved before
      they kept their date. *)
   let ts name link expected =
-    let got = Slack_text.ts_of_permalink link in
+    let got = Slack_text.of_permalink link in
     check
       (Printf.sprintf "%s: %S -> %s" name link
-         (Option.value got ~default:"none"))
+         (match got with None -> "none" | Some (c, ts) -> c ^ " " ^ ts))
       (got = expected)
   in
   let workspace = "https://acme.slack.com/" in
   ts "message"
     (Slack_text.permalink ~workspace ~channel:"C1" ~ts:"1702650000.123456"
        ~thread_ts:None)
-    (Some "1702650000.123456");
+    (Some ("C1", "1702650000.123456"));
   ts "reply in a thread"
     (Slack_text.permalink ~workspace ~channel:"C1" ~ts:"1702650000.123456"
        ~thread_ts:(Some "1702649000.000100"))
-    (Some "1702650000.123456");
+    (Some ("C1", "1702650000.123456"));
   ts "empty" "" None;
   ts "not a message" "https://acme.slack.com/archives/C1" None;
   ts "not digits" "https://acme.slack.com/archives/C1/pabc" None;
+  ts "no channel" "https://acme.slack.com/p1702650000123456" None;
+
+  (* Catching up with Slack. Times are short ts: 1.0 is a message sent before
+     2.0. *)
+  let module C = Slack_catch_up in
+  let cursors t = C.cursors t in
+  let w = [ "C1"; "C2" ] in
+  let first = C.connected C.empty ~watched:w ~now:"5.0" in
+  check "first connection: no gap" (C.gaps first = []);
+  check "first connection: listening starts now"
+    (cursors first = [ ("C1", "5.0"); ("C2", "5.0") ]);
+  let t, fresh = C.heard first ~channel:"C1" "6.0" in
+  check "a live message is new" fresh;
+  check "a live message moves the cursor"
+    (cursors t = [ ("C1", "6.0"); ("C2", "5.0") ]);
+  let t, again = C.heard t ~channel:"C1" "6.0" in
+  check "a message heard twice is new once" (not again);
+  (* The page closes, and opens again later. *)
+  let back =
+    C.connected (C.with_cursors C.empty (cursors t)) ~watched:w ~now:"20.0"
+  in
+  check "reconnecting opens a gap per channel"
+    (C.gaps back = [ ("C1", "6.0"); ("C2", "5.0") ]);
+  let t, fresh = C.heard back ~channel:"C1" "21.0" in
+  check "live during a gap: new" fresh;
+  check "live during a gap: the cursor waits" (C.gaps t = C.gaps back);
+  let t, fresh = C.read t ~channel:"C1" [ "21.0"; "9.0"; "7.0" ] in
+  check "read: what was heard live is not new" (fresh = [ "9.0"; "7.0" ]);
+  check "read: the gap is closed" (C.gaps t = [ ("C2", "5.0") ]);
+  check "read: the cursor moves to the newest"
+    (List.assoc "C1" (cursors t) = "21.0");
+  let t, fresh = C.read t ~channel:"C1" [ "9.0" ] in
+  check "read twice: nothing new" (fresh = []);
+  check "read twice: the cursor stays" (List.assoc "C1" (cursors t) = "21.0");
+  let t, _ = C.heard t ~channel:"C2" "30.0" in
+  let t, fresh = C.read t ~channel:"C2" [] in
+  check "empty gap: nothing new" (fresh = []);
+  check "empty gap: the cursor moves to what was held"
+    (List.assoc "C2" (cursors t) = "30.0");
+  (* A read that fails leaves the gap open, with what was held. *)
+  let t, _ = C.heard back ~channel:"C2" "25.0" in
+  let retry = C.connected t ~watched:w ~now:"40.0" in
+  check "failed read: the gap stays"
+    (C.gaps retry = [ ("C1", "6.0"); ("C2", "5.0") ]);
+  let _, fresh = C.read retry ~channel:"C2" [ "25.0"; "8.0" ] in
+  check "failed read: held messages stay heard" (fresh = [ "8.0" ]);
+  (* Watching changes. *)
+  let t = C.watching back ~watched:[ "C2"; "C3" ] ~now:"50.0" in
+  check "unwatched channels are forgotten, new ones start now"
+    (cursors t = [ ("C2", "5.0"); ("C3", "50.0") ]);
+  check "watching opens no gap, and keeps open ones"
+    (C.gaps t = [ ("C2", "5.0") ]);
+  let t, _ = C.read t ~channel:"C1" [ "60.0" ] in
+  check "a forgotten channel stays forgotten"
+    (List.assoc_opt "C1" (cursors t) = None);
+  check "ts order is numeric"
+    (C.compare_ts "999999999.900000" "1000000000.000000" < 0
+    && C.compare_ts "1702650000.000100" "1702650000.000099" > 0
+    && C.compare_ts "5.0" "5.000000" = 0);
+  check "ts of seconds" (C.ts_of_seconds 1702650000.5 = "1702650000.500000");
 
   if !failures = 0 then print_endline "all tests passed"
   else begin

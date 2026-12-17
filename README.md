@@ -73,7 +73,11 @@ The list of pull requests survives a reload. **Clear** empties it.
 
 **History**, next to the box, keeps the last 8 batches loaded, each with the
 text it came from. Clicking one replays it as if typed: it clears the list,
-puts that text back in the box, and presses **Load**.
+puts that text back in the box, and presses **Load**. Each entry starts with
+its date: when the Slack message was received, or when the paste was last
+loaded. It shows the time alone today, the weekday too in the past week, and
+the day otherwise, written the way your browser's language writes dates;
+hovering it shows the full date.
 
 ## Labels from a classifier (optional)
 
@@ -207,6 +211,18 @@ When a new message matches, from anyone but you:
 
 Only the tab holding the Slack connection notifies, so keep one smashtb tab
 open; it can be in the background.
+
+Messages sent while no smashtb tab was connected, with the computer asleep or
+`run.sh` stopped, are read when a tab connects again. smashtb remembers the
+newest message it heard in each watched channel, and reads what came after it,
+up to the newest 100 per channel. Those that match go to History, and a single
+notification lists them; one message alone gets the usual notification. A
+channel is followed from the moment you tick it, so nothing older is read. The
+very first time, before smashtb has remembered anything, each channel is read
+from its newest message in History, if it has one there.
+Replies in threads are missed, unless they were also sent to the channel. If
+reading fails, the badge says so, and smashtb tries again on the next
+connection, which Slack renews at least every hour or so.
 
 It needs a Slack app of your own. At https://api.slack.com/apps choose
 **Create New App**, then **From a manifest**, and paste:

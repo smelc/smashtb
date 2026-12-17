@@ -159,16 +159,19 @@ let permalink ~workspace ~channel ~ts ~thread_ts =
       Printf.sprintf "%s?thread_ts=%s&cid=%s" base t channel
   | _ -> base
 
-(* The last segment of the path, "p" then the ts's digits without its dot,
-   which has six digits after it. *)
-let ts_of_permalink link =
+(* The path ends with archives, the channel, then "p" and the ts's digits
+   without its dot, which has six digits after it. *)
+let of_permalink link =
   let path = List.hd (String.split_on_char '?' link) in
-  let last = List.hd (List.rev (String.split_on_char '/' path)) in
-  let n = String.length last in
-  let digits =
-    if n > 7 && last.[0] = 'p' then String.sub last 1 (n - 1) else ""
-  in
-  if digits <> "" && String.for_all (fun c -> c >= '0' && c <= '9') digits then
-    let k = String.length digits - 6 in
-    Some (String.sub digits 0 k ^ "." ^ String.sub digits k 6)
-  else None
+  match List.rev (String.split_on_char '/' path) with
+  | last :: channel :: "archives" :: _ when channel <> "" ->
+      let n = String.length last in
+      let digits =
+        if n > 7 && last.[0] = 'p' then String.sub last 1 (n - 1) else ""
+      in
+      if digits <> "" && String.for_all (fun c -> c >= '0' && c <= '9') digits
+      then
+        let k = String.length digits - 6 in
+        Some (channel, String.sub digits 0 k ^ "." ^ String.sub digits k 6)
+      else None
+  | _ -> None

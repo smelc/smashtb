@@ -168,6 +168,18 @@ let history ~team ~n channel =
        (message_of_event ~channel ~team)
        (J.list Fun.id (Jv.get j "messages")))
 
+(* The messages after message [ts], newest first: the newest [limit] of them
+   if there are more. Slack's oldest bound leaves [ts] itself out. *)
+let since ~team ~limit channel ts =
+  let* j =
+    call "conversations.history"
+      [ ("channel", channel); ("oldest", ts); ("limit", string_of_int limit) ]
+  in
+  return
+    (List.filter_map
+       (message_of_event ~channel ~team)
+       (J.list Fun.id (Jv.get j "messages")))
+
 (* The replies in the thread started by message [ts], oldest first, up to
    [limit] of them. *)
 let replies ~team ~limit ~channel ts =

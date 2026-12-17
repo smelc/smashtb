@@ -74,6 +74,12 @@ val history : team:string -> n:int -> string -> message list Task.t
     there can be fewer than [n]. [team] is the workspace [channel] belongs to.
 *)
 
+val since : team:string -> limit:int -> string -> string -> message list Task.t
+(** [since ~team ~limit channel ts] is the messages of [channel] sent after
+    message [ts], newest first: the newest [limit] of them if there are more.
+    Like {!history}, it leaves out replies in threads not sent to the channel,
+    edits, deletions and the like. *)
+
 val replies :
   team:string -> limit:int -> channel:string -> string -> message list Task.t
 (** [replies ~team ~limit ~channel ts] is the replies in the thread started by

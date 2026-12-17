@@ -132,7 +132,8 @@ let entry_of_jv j =
          (* Saved before entries kept a date: a Slack message's is in its
             address. *)
          Option.bind slack (fun o ->
-             Option.bind (Smashtb.Slack_text.ts_of_permalink o.link) slack_ms));
+             Option.bind (Smashtb.Slack_text.of_permalink o.link)
+               (fun (_, ts) -> slack_ms ts)));
   }
 
 (* An entry's text must load its pull requests, since a click puts the text
@@ -792,11 +793,62 @@ let slack_svg =
    fill-opacity=\".9\"/><rect x=\"1\" y=\"9.1\" width=\"14\" height=\"2.6\" \
    rx=\"1.3\" fill=\"#ECB22E\" fill-opacity=\".9\"/></svg>"
 
-(* [on_match me m ~channel] is told about every message, not written by the
-   user, from a watched channel that matches the pattern, [channel] being its
-   name. The result redraws the badge, whose text says what [config] watches:
-   call it after changing [config]. *)
-let start_slack ~me ~config ~on_match set_state badge =
+(* {2 Catching up with Slack} *)
+
+module Catch_up = Smashtb.Slack_catch_up
+
+(* Where each watched channel's cursor is stored: the newest message heard
+   from it, as a JSON object from channel id to ts. *)
+let cursors_key = "smashtb.slack.cursors"
+
+(* [None] when no cursor was ever stored: the first time catching up. *)
+let load_cursors () =
+  match
+    Option.map (fun s -> Json.decode (Jstr.v s)) (Store.get cursors_key)
+  with
+  | None -> None
+  | Some (Ok j) when not (Jv.is_none j) ->
+      let keys = Jv.call (Jv.get Jv.global "Object") "keys" [| j |] in
+      Some
+        (List.filter_map
+           (fun k -> match Jread.str j k with "" -> None | ts -> Some (k, ts))
+           (Jv.to_list Jv.to_string keys))
+  | Some _ -> Some []
+
+let save_cursors l =
+  Store.set cursors_key
+    (Jstr.to_string
+       (Json.encode
+          (Jv.obj
+             (Array.of_list (List.map (fun (k, v) -> (k, Jv.of_string v)) l)))))
+
+(* Where to start reading each channel the first time: its newest message in
+   the history [entries]. A matching message heard after that one would be in
+   the history too, above it, so what came after it was never heard. *)
+let history_cursors entries =
+  List.fold_left
+    (fun acc e ->
+      match
+        Option.bind e.slack (fun o -> Smashtb.Slack_text.of_permalink o.link)
+      with
+      | None -> acc
+      | Some (channel, ts) -> (
+          match List.assoc_opt channel acc with
+          | Some newer when Catch_up.compare_ts newer ts >= 0 -> acc
+          | _ -> (channel, ts) :: List.remove_assoc channel acc))
+    [] entries
+
+(* The most messages read per channel on connecting: the newest ones, if more
+   were sent while no page listened. The history keeps fewer anyway. *)
+let catch_up_limit = 100
+
+(* [on_match me ms] is told about every message, not written by the user, from
+   a watched channel that matches the pattern, each with its channel's name:
+   one at a time as they arrive, or, on connecting, those sent while no page
+   listened, oldest first. The result redraws the badge, whose text says what
+   [config] watches: call it after changing [config]. [first_cursors ()] is
+   where to start reading each channel when no cursor was ever stored. *)
+let start_slack ~me ~config ~on_match ~first_cursors set_state badge =
   if not (Slack.configured ()) then begin
     El.set_class (Jstr.v "hidden") true badge;
     ignore
@@ -807,6 +859,36 @@ let start_slack ~me ~config ~on_match set_state badge =
        token. *)
     let who = ref None in
     let matched = ref 0 in
+    (* What is known of the messages sent while no page listened, see
+       Smashtb.Slack_catch_up. Its cursors are stored, and read back before
+       every change: another tab may have held the connection since. *)
+    let missed = ref Catch_up.empty in
+    let update f =
+      let stored =
+        match load_cursors () with Some l -> l | None -> first_cursors ()
+      in
+      let t, x = f (Catch_up.with_cursors !missed stored) in
+      missed := t;
+      save_cursors (Catch_up.cursors t);
+      x
+    in
+    let now_ts () = Catch_up.ts_of_seconds (now_ms () /. 1000.) in
+    let watched_ids () =
+      List.map
+        (fun (ch : Slack_config.channel) -> ch.id)
+        (Slack_config.watched_anywhere !config)
+    in
+    let channel_name id =
+      match
+        List.find_opt
+          (fun (ch : Slack_config.channel) -> ch.id = id)
+          (Slack_config.watched_anywhere !config)
+      with
+      | Some ch -> ch.name
+      | None -> id
+    in
+    (* Why the last reading of missed messages failed, for the badge. *)
+    let missed_error = ref None in
     let connected () =
       match !who with
       | Some (Error e) -> Broken ("Slack turned the user token down: " ^ e)
@@ -828,6 +910,15 @@ let start_slack ~me ~config ~on_match set_state badge =
                 n
                 (plural n "channel" "channels")
           in
+          let missed =
+            match !missed_error with
+            | None -> ""
+            | Some why ->
+                Printf.sprintf
+                  " Could not read the messages sent while away (%s); trying \
+                   again on the next connection."
+                  why
+          in
           let notifications =
             match Notify.permission () with
             | Granted -> ""
@@ -839,8 +930,8 @@ let start_slack ~me ~config ~on_match set_state badge =
           in
           Works
             (Some
-               (Printf.sprintf "Connected to Slack%s. %s%s" as_ watching
-                  notifications))
+               (Printf.sprintf "Connected to Slack%s. %s%s%s" as_ watching
+                  missed notifications))
     in
     let take_over = ref ignore in
     let here =
@@ -891,37 +982,113 @@ let start_slack ~me ~config ~on_match set_state badge =
               (Printf.sprintf "Slack: %s. Trying again in %d s." why seconds))
     in
     show_ref := show;
+    (* Whether [m] is for [on_match]: the same test for messages heard live
+       and for those read on connecting. *)
+    let wanted (me : Slack.me option) (m : Slack.message) =
+      let c = !config in
+      let mine =
+        match me with Some me -> me.user_id = m.user | None -> false
+      in
+      (not mine)
+      && Slack_config.is_watched c ~team:m.team m.channel
+      && Slack_config.matches c m.text
+    in
+    (* Read the gaps of the workspace's channels: the messages sent while no
+       page listened. Once the socket says hello and auth.test has answered,
+       whichever comes last. A failed read leaves its gap for the next
+       connection, which Slack makes at least every hour or so. *)
+    let catch_up () =
+      match (!who, !state) with
+      | Some (Ok (me : Slack.me)), Slack.Connected ->
+          let ours =
+            List.map
+              (fun (ch : Slack_config.channel) -> ch.id)
+              (Slack_config.watched !config ~team:me.team_id)
+          in
+          let gaps =
+            List.filter
+              (fun (ch, _) -> List.mem ch ours)
+              (Catch_up.gaps !missed)
+          in
+          let read (channel, since) =
+            Fut.map
+              (fun r -> (channel, r))
+              (Slack.since ~team:me.team_id ~limit:catch_up_limit channel since)
+          in
+          if gaps <> [] then (
+            Fut.await (Fut.of_list (List.map read gaps)) @@ fun results ->
+            let fresh, failed =
+              List.fold_left
+                (fun (fresh, failed) (channel, r) ->
+                  match r with
+                  | Ok (ms : Slack.message list) ->
+                      let tss =
+                        update (fun t ->
+                            Catch_up.read t ~channel
+                              (List.map (fun (m : Slack.message) -> m.ts) ms))
+                      in
+                      ( List.filter
+                          (fun (m : Slack.message) -> List.mem m.ts tss)
+                          ms
+                        @ fresh,
+                        failed )
+                  | Error e ->
+                      (fresh, ("#" ^ channel_name channel ^ ": " ^ e) :: failed))
+                ([], []) results
+            in
+            (missed_error :=
+               match failed with
+               | [] -> None
+               | _ -> Some (String.concat ", " (List.rev failed)));
+            let matches =
+              List.sort
+                (fun (a : Slack.message) (b : Slack.message) ->
+                  Catch_up.compare_ts a.ts b.ts)
+                (List.filter (wanted (Some me)) fresh)
+            in
+            matched := !matched + List.length matches;
+            show !state;
+            if matches <> [] then
+              on_match (Some me)
+                (List.map
+                   (fun (m : Slack.message) -> (m, channel_name m.channel))
+                   matches))
+      | _ -> ()
+    in
+    (* On hello, before any message: every watched channel heard from before
+       has a gap, which live messages must not move its cursor past. *)
+    let on_state s =
+      if s = Slack.Connected then
+        update (fun t ->
+            (Catch_up.connected t ~watched:(watched_ids ()) ~now:(now_ts ()), ()));
+      show s;
+      if s = Slack.Connected then catch_up ()
+    in
     Fut.await me (fun r ->
         who := Some r;
-        show !state);
+        show !state;
+        catch_up ());
     let slack =
-      Slack.start ~on_state:show ~on_message:(fun (m : Slack.message) ->
-          let c = !config in
+      Slack.start ~on_state ~on_message:(fun (m : Slack.message) ->
           let me = match !who with Some (Ok me) -> Some me | _ -> None in
-          let mine =
-            match me with Some me -> me.user_id = m.user | None -> false
+          let fresh =
+            if Slack_config.is_watched !config ~team:m.team m.channel then
+              update (fun t -> Catch_up.heard t ~channel:m.channel m.ts)
+            else true
           in
-          if
-            (not mine)
-            && Slack_config.is_watched c ~team:m.team m.channel
-            && Slack_config.matches c m.text
-          then begin
+          if fresh && wanted me m then begin
             incr matched;
             show !state;
-            let channel =
-              match
-                List.find_opt
-                  (fun (ch : Slack_config.channel) -> ch.id = m.channel)
-                  (Slack_config.watched c ~team:m.team)
-              with
-              | Some ch -> ch.name
-              | None -> m.channel
-            in
-            on_match me m ~channel
+            on_match me [ (m, channel_name m.channel) ]
           end)
     in
     take_over := slack.take_over;
-    fun () -> show !state
+    fun () ->
+      (* The watched channels may have changed: listening to a new one starts
+         now, and one no longer watched is forgotten. *)
+      update (fun t ->
+          (Catch_up.watching t ~watched:(watched_ids ()) ~now:(now_ts ()), ()));
+      show !state
   end
 
 let () =
@@ -1403,8 +1570,10 @@ let () =
           set_token_state (Broken ("GitHub turned this token down: " ^ e)))
   end;
 
-  (* A matching Slack message: say so, and keep it in the history so its pull
-     requests can be loaded later. Names come from Slack, at most once each. *)
+  (* Matching Slack messages, each with its channel's name, oldest first: one
+     heard live, or those read on connecting. Say so, and keep them in the
+     history so their pull requests can be loaded later. Names come from
+     Slack, at most once each. *)
   let slack_names = ref Urls.empty in
   let name_of id =
     match Urls.find_opt id !slack_names with
@@ -1417,74 +1586,121 @@ let () =
             n)
           (Slack.author_name id)
   in
-  let on_slack_match (me : Slack.me option) (m : Slack.message) ~channel =
-    let ids = m.user :: Smashtb.Slack_text.user_mentions m.text in
+  let on_slack_match (me : Slack.me option) (ms : (Slack.message * string) list)
+      =
+    let ids =
+      List.sort_uniq compare
+        (List.concat_map
+           (fun ((m : Slack.message), _) ->
+             m.user :: Smashtb.Slack_text.user_mentions m.text)
+           ms)
+    in
     Fut.await (Fut.of_list (List.map name_of ids)) @@ fun named ->
     let names = List.combine ids named in
-    let author = List.assoc m.user names in
-    let text =
-      Smashtb.Slack_text.plain ~user:(fun id -> List.assoc_opt id names) m.text
+    let user id = List.assoc_opt id names in
+    let made =
+      List.map
+        (fun ((m : Slack.message), channel) ->
+          let author = Option.value (user m.user) ~default:m.user in
+          let text = Smashtb.Slack_text.plain ~user m.text in
+          (* What the history keeps, and puts in the box: the message with
+             its links' addresses, so it loads the same pull requests as the
+             message. *)
+          let source = Smashtb.Slack_text.plain ~addresses:true ~user m.text in
+          let link =
+            match me with
+            | Some me when me.url <> "" ->
+                Smashtb.Slack_text.permalink ~workspace:me.url
+                  ~channel:m.channel ~ts:m.ts ~thread_ts:m.thread_ts
+            | _ -> ""
+          in
+          let refs = Gh.extract_refs m.text in
+          let received =
+            Some (Option.value (slack_ms m.ts) ~default:(now_ms ()))
+          in
+          ( { source; refs; slack = Some { channel; author; link }; received },
+            (m, channel, author, text) ))
+        ms
     in
-    (* What the history keeps, and puts in the box: the message with its
-       links' addresses, so it loads the same pull requests as the message. *)
-    let source =
-      Smashtb.Slack_text.plain ~addresses:true
-        ~user:(fun id -> List.assoc_opt id names)
-        m.text
-    in
-    let link =
-      match me with
-      | Some me when me.url <> "" ->
-          Smashtb.Slack_text.permalink ~workspace:me.url ~channel:m.channel
-            ~ts:m.ts ~thread_ts:m.thread_ts
-      | _ -> ""
-    in
-    let refs = Gh.extract_refs m.text in
-    let entry =
-      {
-        source;
-        refs;
-        slack = Some { channel; author; link };
-        received = Some (Option.value (slack_ms m.ts) ~default:(now_ms ()));
-      }
-    in
-    history :=
-      entry
-      :: List.filter
-           (fun e ->
-             match e.slack with Some o -> o.link <> link | None -> true)
-           !history;
+    (* Oldest first, each on top of the last, so the newest ends up first. A
+       message already in the history moves up rather than showing twice. *)
+    List.iter
+      (fun (entry, _) ->
+        let link = match entry.slack with Some o -> o.link | None -> "" in
+        history :=
+          entry
+          :: List.filter
+               (fun e ->
+                 match e.slack with
+                 | Some o -> link = "" || o.link <> link
+                 | None -> true)
+               !history)
+      made;
     history := keep_recent !history;
     save_history !history;
     render_history ();
     (* A click brings this tab forward (Notify does that) on the pull
-       requests, with the message's own ones loaded. The message itself stays
-       one click away, in the history. *)
-    let show_here () =
+       requests, with the messages' own ones loaded. The messages themselves
+       stay one click away, in the history. *)
+    let show_here ~none ~loaded refs =
       if El.class' (Jstr.v "on-slack") doc_body then
         Jv.set (Jv.get Jv.global "location") "hash" (Jv.of_string "");
+      let urls = List.sort_uniq compare (List.map Gh.ref_url refs) in
       match refs with
-      | [] ->
-          say
-            (Printf.sprintf
-               "That message in #%s links no pull request; it is in the \
-                history, which opens it in Slack."
-               channel)
+      | [] -> say none
       | refs ->
-          let n = List.length refs in
+          let n = List.length urls in
           List.iter (fun r -> add_ref r) refs;
-          say
-            (Printf.sprintf "Loaded %d %s from #%s." n
-               (plural n "pull request" "pull requests")
-               channel)
+          say (loaded n (plural n "pull request" "pull requests"))
     in
     (* The ball tells smashtb's notifications apart from others. *)
-    Notify.show ~title:("🎾 #" ^ channel)
-      ~body:(author ^ ": " ^ Smashtb.Slack_text.excerpt 240 text)
-      ~tag:m.channel ~on_click:show_here
+    match made with
+    | [] -> ()
+    | [ (_, (m, channel, author, text)) ] ->
+        Notify.show ~title:("🎾 #" ^ channel)
+          ~body:(author ^ ": " ^ Smashtb.Slack_text.excerpt 240 text)
+          ~tag:m.channel
+          ~on_click:(fun () ->
+            show_here (Gh.extract_refs m.text)
+              ~none:
+                (Printf.sprintf
+                   "That message in #%s links no pull request; it is in the \
+                    history, which opens it in Slack."
+                   channel) ~loaded:(fun n what ->
+                Printf.sprintf "Loaded %d %s from #%s." n what channel))
+    | several ->
+        (* Messages read on connecting: one notification for them all. *)
+        let n = List.length several in
+        let shown = 4 in
+        let lines =
+          List.filteri (fun i _ -> i < shown) (List.rev several)
+          |> List.map (fun (_, (_, channel, author, text)) ->
+              Printf.sprintf "#%s \xc2\xb7 %s: %s" channel author
+                (Smashtb.Slack_text.excerpt 60 text))
+        in
+        let more =
+          if n > shown then [ Printf.sprintf "and %d more" (n - shown) ] else []
+        in
+        Notify.show
+          ~title:(Printf.sprintf "🎾 %d messages while you were away" n)
+          ~body:(String.concat "\n" (lines @ more))
+          ~tag:"smashtb-missed"
+          ~on_click:(fun () ->
+            show_here
+              (List.concat_map (fun (e, _) -> e.refs) made)
+              ~none:
+                (Printf.sprintf
+                   "None of those %d messages links a pull request; they are \
+                    in the history, which opens them in Slack."
+                   n)
+              ~loaded:(fun k what ->
+                Printf.sprintf
+                  "Loaded %d %s from %d messages sent while you were away." k
+                  what n))
   in
   refresh_slack :=
     start_slack ~me:slack_me ~config:slack_config ~on_match:on_slack_match
+      ~first_cursors:(fun () -> history_cursors !history)
       set_slack_state slack_badge;
 
   (* The list deliberately starts empty; the history column is what brings a

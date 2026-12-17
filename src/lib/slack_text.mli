@@ -42,7 +42,7 @@ val permalink :
     reply in a thread ([thread_ts] set and different from [ts]) opens in its
     thread. *)
 
-val ts_of_permalink : string -> string option
-(** [ts_of_permalink link] is the message [link] points at, as {!permalink}
-    writes it: [Some ts] for any address [permalink] makes, [None] for one that
-    names no message. *)
+val of_permalink : string -> (string * string) option
+(** [of_permalink link] is the channel and the message [link] points at, as
+    {!permalink} writes them: [Some (channel, ts)] for any address [permalink]
+    makes, [None] for one that names no message. *)
