@@ -3,7 +3,12 @@
 open Brr
 open Ui
 
-type parts = { badge : El.t; pane : El.t; start : string option -> unit }
+type parts = {
+  badge : El.t;
+  pane : El.t;
+  start : string option -> unit;
+  stop : Reviewer.stop_reason -> unit Task.t;
+}
 
 let short_sha s = if String.length s > 7 then String.sub s 0 7 else s
 
@@ -38,6 +43,8 @@ let make ~card (pr : Gh.pr) =
      again when a new one is done. *)
   let shown = ref None in
   let polling = ref false in
+  (* Why the card went, once it did, as its review is then stopped. *)
+  let gone = ref None in
 
   let badge_el = El.span ~at:[ cls "badge b-review hidden" ] [] in
   let set_badge ~style ~tip text =
@@ -120,7 +127,18 @@ let make ~card (pr : Gh.pr) =
                 (Printf.sprintf
                    "The AI review of %s at commit %s failed at %s: %s" name
                    (short_sha r.sha) (clock finished) error)
-              "AI review failed")
+              "AI review failed"
+        | Stopped { why; finished } ->
+            set_badge ~style:"b-quiet"
+              ~tip:
+                (Printf.sprintf
+                   "The AI review of %s at commit %s was stopped at %s, when \
+                    you %s."
+                   name (short_sha r.sha) (clock finished)
+                   (match why with
+                   | Approved -> "approved the pull request"
+                   | Dismissed -> "dismissed the pull request from the list"))
+              "AI review stopped")
   in
 
   (* The pane is made empty first, as its Hide button needs to refresh it. *)
@@ -236,7 +254,7 @@ let make ~card (pr : Gh.pr) =
     pr.state = "open" && Option.is_some !label
     &&
     match (!current, note) with
-    | Some { state = Done _ | Failed _; _ }, _ -> true
+    | Some { state = Done _ | Failed _ | Stopped _; _ }, _ -> true
     | None, Some (Reviewer.Not_started _) -> true
     | _ -> false
   in
@@ -273,7 +291,23 @@ let make ~card (pr : Gh.pr) =
          ~wanted:(fun () -> on_page card)
          ?again ~url ~sha:pr.head_sha ~label ())
       (function
-        | Ok answer -> apply answer
+        | Ok ((r, _) as answer) ->
+            (* The card went while the review was being started, maybe
+               before run.sh heard of it, and so could not stop it then. *)
+            (match (!gone, r) with
+            | Some why, Some { state = Starting | Running _; _ } ->
+                Fut.await (Reviewer.stop ~url ~why) (function
+                  | Ok () -> ()
+                  | Error e ->
+                      Console.error
+                        [
+                          Jstr.v
+                            (Printf.sprintf
+                               "The AI review of %s could not be stopped: %s"
+                               name e);
+                        ])
+            | _ -> ());
+            apply answer
         | Error e -> apply (!current, Some (Reviewer.Not_started e)))
   in
   (on_again :=
@@ -300,4 +334,9 @@ let make ~card (pr : Gh.pr) =
     badge = El.span ~at:[ cls "review-badge" ] [ badge_el; again_btn ];
     pane;
     start;
+    stop =
+      (fun why ->
+        gone := Some why;
+        if Reviewer.configured () then Reviewer.stop ~url ~why
+        else Task.return ());
   }

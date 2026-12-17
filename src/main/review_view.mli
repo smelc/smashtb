@@ -12,6 +12,10 @@ type parts = {
           request is closed. [None], when the classifier failed or there is
           none, only shows a review there already is. Call it once, when the
           card is on the page. *)
+  stop : Reviewer.stop_reason -> unit Task.t;
+      (** [stop why] stops the pull request's review if it is starting or
+          running, see {!Reviewer.stop}, as the card goes [why]. One the card
+          asked for and that starts later is stopped as well. *)
 }
 
 val make : card:Brr.El.t -> Gh.pr -> parts

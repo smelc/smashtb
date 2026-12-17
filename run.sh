@@ -277,21 +277,24 @@ MARKDOWN_MAX = 2 * 1024 * 1024  # bytes of a review the page is sent at most
 
 # Pull request address, lower-cased -> its review, a dict:
 #   state     "starting" until `start` says it reviews, then "running", then
-#             "done" or "failed"
+#             "done" or "failed"; or "stopped", from either of the first two,
+#             when the page approved or dismissed the pull request
 #   url, sha, label    what it was started for
 #   started   when, in seconds since the epoch
 #   id        what the reviewer calls it, once running
 #   link      the absolute path of the review's Markdown file, once done
 #   error     why it failed, once failed
-#   finished  when it ended, once done or failed
+#   why       "approved" or "dismissed", once stopped
+#   finished  when it ended, once done, failed or stopped
 # Keys starting with _ are for the server alone, never saved or sent. A pull
 # request the reviewer chose not to review has no entry, so that the next load
 # asks again. Everything but "starting" entries is saved in REVIEWS_FILE.
 reviews = {}
 # The `start` processes of reviews, each a dict: key, the pull request's;
-# proc; started; and told, whether it was told to stop. One is kept until its
-# whole process group is gone, as whatever it left running in the background
-# is stopped too once it has run for longer than REVIEWER_TTL.
+# proc; started; and kill_at, None until it is asked to stop, then when it is
+# killed if it has not stopped by then. One is kept until its whole process
+# group is gone, as whatever it left running in the background is stopped too
+# once it has run for longer than REVIEWER_TTL.
 review_procs = []
 # Keys of the reviews a `status` is being asked about right now.
 checking = set()
@@ -455,7 +458,8 @@ def log_lines(who, short, data):
 #   reviewer status <id>                prints "running" or "done <file>"
 # Its first line of output is its answer. `start` may go on running after it,
 # doing the review itself: it is stopped once the review has taken longer than
-# REVIEWER_TTL, as is every process it started. Any exit but 0 is a failure.
+# REVIEWER_TTL, or when the page approves or dismisses the pull request, as is
+# every process it started. Any exit but 0 is a failure.
 
 
 def short_of(url):
@@ -475,12 +479,22 @@ def fail(r, why):
     r.update(state="failed", error=why, finished=time.time())
 
 
+def ask_to_stop(p, now):
+    """Ask the process group of review process [p] to stop, unless it was
+    already: review_watchdog kills it ten seconds later. Called with
+    reviews_lock held."""
+    if p["kill_at"] is None:
+        kill_group(p["proc"], signal.SIGTERM)
+        p["kill_at"] = now + 10
+
+
 def stop_review_procs(key):
     """Stop what the reviews of [key] run, if anything. Called with
     reviews_lock held."""
+    now = time.time()
     for p in review_procs:
         if p["key"] == key:
-            kill_group(p["proc"], signal.SIGTERM)
+            ask_to_stop(p, now)
 
 
 def group_gone(proc):
@@ -512,7 +526,7 @@ def load_reviews():
             pass
         return
     for key, r in saved.items():
-        if (isinstance(r, dict) and r.get("state") in ("running", "done", "failed")
+        if (isinstance(r, dict) and r.get("state") in ("running", "done", "failed", "stopped")
                 and isinstance(r.get("started"), (int, float))
                 and isinstance(r.get("url"), str)
                 and (r["state"] != "running" or isinstance(r.get("id"), str))):
@@ -548,7 +562,7 @@ def start_review(key, url, sha, label):
     except OSError as e:
         return "error", "could not run %s: %s" % (REVIEWER, e.strerror or e), None
     with reviews_lock:
-        review_procs.append({"key": key, "proc": proc, "started": time.time(), "told": False})
+        review_procs.append({"key": key, "proc": proc, "started": time.time(), "kill_at": None})
     # Everything it says goes to the terminal as it says it, but for its
     # answer, which goes to [answers]; the last line on its standard error is
     # kept, to say why it failed.
@@ -706,11 +720,10 @@ def review_watchdog():
             # Asked nicely first, then not: ten seconds to tidy up.
             review_procs[:] = [p for p in review_procs if not group_gone(p["proc"])]
             for p in review_procs:
-                if now >= p["started"] + REVIEWER_TTL + 10:
+                if p["kill_at"] is not None and now >= p["kill_at"]:
                     kill_group(p["proc"], signal.SIGKILL)
-                elif now >= p["started"] + REVIEWER_TTL and not p["told"]:
-                    kill_group(p["proc"], signal.SIGTERM)
-                    p["told"] = True
+                elif now >= p["started"] + REVIEWER_TTL:
+                    ask_to_stop(p, now)
             if changed:
                 save_reviews()
         for key, r in due:
@@ -767,6 +780,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.review(body)
         elif path == "/review/markdown":
             self.review_markdown(body)
+        elif path == "/review/stop":
+            self.review_stop(body)
         else:
             self.send_error(404)
 
@@ -884,22 +899,68 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         outcome, said, started = start_review(key, url, sha, label)
         with reviews_lock:
-            if outcome == "started":
+            stopped = r["state"] == "stopped"
+            if stopped:
+                # Stopped while `start` ran, see review_stop: so is whatever
+                # `start` left running, which may have begun after the stop.
+                stop_review_procs(key)
+            if outcome == "started" and not stopped:
                 r.update(state="running", id=said, _proc=started[0],
                          _next_check=time.time() + CHECK_EVERY)
                 save_reviews()
                 now, note = dict(r), None
+            elif stopped and outcome != "skip":
+                now, note = dict(r), None
             else:
                 # Nothing started, so nothing to remember: the review it was to
-                # replace, if any, stays.
+                # replace, if any, stays. That holds for one stopped as it
+                # started, if the reviewer chose not to review after all.
                 if prev is None:
                     reviews.pop(key, None)
                 else:
                     reviews[key] = prev
+                if stopped:
+                    save_reviews()
                 now, note = prev and dict(prev), {"kind": outcome, "text": said}
-        if outcome == "started":
+        if outcome == "started" and not stopped:
             threading.Thread(target=watch_start, args=(key, *started), daemon=True).start()
         answer(now, note)
+
+    def review_stop(self, body):
+        """Stop the review of the pull request at the address in [body], form
+        encoded, if it is starting or running, because the page approved or
+        dismissed the pull request: why=approved or why=dismissed. Everything
+        the review runs here is asked to stop, then killed ten seconds later,
+        and the review is kept as stopped. Answers {"ok": true, "review": the
+        review or null}."""
+        if not REVIEWER:
+            self.send_json(200, b'{"ok": false, "error": "no reviewer is set"}')
+            return
+        fields = urllib.parse.parse_qs(body.decode("utf-8", "replace"))
+        url = fields.get("url", [""])[0]
+        why = fields.get("why", [""])[0]
+        if not PR_URL.fullmatch(url):
+            self.bad_request("not a pull request on github.com: %r" % url)
+            return
+        if why not in ("approved", "dismissed"):
+            self.bad_request("not a reason to stop a review: %r" % why)
+            return
+        key = url.lower()
+        with reviews_lock:
+            r = reviews.get(key)
+            stopped = r is not None and r["state"] in ("starting", "running")
+            if stopped:
+                r.update(state="stopped", why=why, finished=time.time())
+                stop_review_procs(key)
+                save_reviews()
+            now = r and dict(r)
+        if stopped:
+            print("stopped the AI review of %s, as it was %s in smashtb"
+                  % (short_of(url), why), flush=True)
+        self.send_json(200, json.dumps({
+            "ok": True,
+            "review": public(now) if now is not None else None,
+        }).encode())
 
     def review_markdown(self, body):
         """The Markdown of the finished review of the pull request at the

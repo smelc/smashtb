@@ -2,11 +2,14 @@
 
 module J = Jread
 
+type stop_reason = Approved | Dismissed
+
 type state =
   | Starting
   | Running of { id : string }
   | Done of { file : string; finished : float }
   | Failed of { error : string; finished : float }
+  | Stopped of { why : stop_reason; finished : float }
 
 type review = {
   sha : string;
@@ -36,6 +39,19 @@ let review_of_json j =
             error = J.str ~default:"no reason given" j "error";
             finished = time "finished";
           }
+    | "stopped" -> (
+        match J.str j "why" with
+        | "approved" -> Stopped { why = Approved; finished = time "finished" }
+        | "dismissed" -> Stopped { why = Dismissed; finished = time "finished" }
+        | s ->
+            Failed
+              {
+                error =
+                  Printf.sprintf
+                    "run.sh says it was stopped because of %S, which is unknown"
+                    s;
+                finished = time "finished";
+              })
     | s ->
         Failed
           {
@@ -76,6 +92,13 @@ let review ~wanted ?(again = false) ~url ~sha ~label () =
 let lookup ~url =
   Fut.map (Result.map review_field)
     (Local_server.post "/review" [ ("url", url) ])
+
+let stop ~url ~why =
+  let why =
+    match why with Approved -> "approved" | Dismissed -> "dismissed"
+  in
+  Fut.map (Result.map ignore)
+    (Local_server.post "/review/stop" [ ("url", url); ("why", why) ])
 
 let markdown ~url =
   Fut.map

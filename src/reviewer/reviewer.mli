@@ -4,9 +4,13 @@
     pull request, given the label {!Classifier} gives it, and later says where
     the review is: a Markdown file. run.sh's server runs it, remembers the
     reviews it started, at most one per pull request and across restarts, and
-    stops one that takes longer than [$SMASHTB_REVIEWER_TTL] minutes. The page
-    only learns whether there is a reviewer, and asks the server about reviews.
-*)
+    stops one that takes longer than [$SMASHTB_REVIEWER_TTL] minutes, or that
+    the page asks it to stop. The page only learns whether there is a reviewer,
+    and asks the server about reviews. *)
+
+(** Why a review was stopped before it was done: the page approved the pull
+    request, or dismissed it from its list. *)
+type stop_reason = Approved | Dismissed
 
 type state =
   | Starting  (** the reviewer has not said yet whether it reviews *)
@@ -15,6 +19,7 @@ type state =
       (** the review, an absolute path on the machine run.sh runs on, and when
           it was done *)
   | Failed of { error : string; finished : float }
+  | Stopped of { why : stop_reason; finished : float }
 
 type review = {
   sha : string;  (** the commit reviewed *)
@@ -59,6 +64,12 @@ val review :
 val lookup : url:string -> review option Task.t
 (** [lookup ~url] is the review of the pull request at [url], if there is one.
     It never starts one, and answers at once. *)
+
+val stop : url:string -> why:stop_reason -> unit Task.t
+(** [stop ~url ~why] stops the review of the pull request at [url] if it is
+    starting or running, and keeps it as stopped [why]. Everything the review
+    runs under run.sh is stopped, but work it handed to a service elsewhere goes
+    on. It does nothing to a review that is over, or when there is none. *)
 
 val markdown : url:string -> string Task.t
 (** [markdown ~url] is the Markdown of the finished review of the pull request

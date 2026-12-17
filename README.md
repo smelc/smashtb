@@ -150,6 +150,11 @@ review status <id>
   done by then fails, and everything `start` runs is stopped, including what it
   left running in the background: politely, then 10 seconds later not. `start`
   and `status` must each answer within two minutes.
+- **Approve** and **Dismiss** stop the pull request's review if it is still
+  going: everything `start` runs is stopped, politely then 10 seconds later
+  not. Loaded again, the pull request says *AI review stopped*, and **Review
+  again** starts a new one. A review running elsewhere is only forgotten:
+  smashtb stops asking `status` about it, but the work goes on.
 - Stopping `run.sh` stops the reviews it runs, which fail. A review running
   elsewhere goes on, and is asked about again once `run.sh` is back.
 - The reviews are kept in `~/.local/state/smashtb/reviews.json` (under

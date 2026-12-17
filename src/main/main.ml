@@ -482,7 +482,7 @@ let render_base (pr : Gh.pr) =
   (el, set_parent)
 
 let render_pr ~token ~(on_api : (unit, string) result -> unit)
-    ~(on_gone : Gh.pr_ref -> unit)
+    ~(on_gone : Gh.pr_ref -> unit Task.t -> unit)
     ~(repo_labels : owner:string -> repo:string -> Gh.label list Task.t)
     (pr : Gh.pr) =
   let files = List.map render_file pr.files in
@@ -526,9 +526,11 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
     El.set_class (Jstr.v "hidden") false error_box
   in
   let clear_error () = El.set_class (Jstr.v "hidden") true error_box in
-  let gone () =
+  (* Gone, approved or dismissed: its AI review is of no use any more. *)
+  let gone why =
+    let stopping = review.stop why in
     El.remove card;
-    on_gone pr.pr_ref
+    on_gone pr.pr_ref stopping
   in
 
   (* Nothing left to approve: either it is already in, or someone's approval
@@ -561,7 +563,7 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
         Fut.await (Gh.approve ~token pr.pr_ref) (function
           | Ok () ->
               on_api (Ok ());
-              gone ()
+              gone Reviewer.Approved
           | Error e ->
               on_api (Error e);
               busy false;
@@ -576,7 +578,7 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
     button ~classes:"btn"
       ~title:
         "Remove this PR from the list without approving it. Nothing is sent to \
-         GitHub." "Dismiss" (fun () -> gone ());
+         GitHub." "Dismiss" (fun () -> gone Reviewer.Dismissed);
 
   let base_el, set_parent = render_base pr in
   let badges =
@@ -1166,14 +1168,26 @@ let () =
 
   (* Dropping a pull request leaves the others where they are: re-deriving the
      order here would shuffle anything stacked on the one that just went. *)
-  let forget r =
+  let forget ?stopping r =
     let key = Gh.ref_url r in
     (match Urls.find_opt key !loaded with
     | Some slot -> El.remove slot.el
     | None -> ());
     loaded := Urls.remove key !loaded;
     refresh_list ();
-    say (Printf.sprintf "%s removed from the list." (Gh.ref_to_string r))
+    say (Printf.sprintf "%s removed from the list." (Gh.ref_to_string r));
+    (* [stopping] stops its AI review, which goes on if that fails. *)
+    Option.iter
+      (fun stopping ->
+        Fut.await stopping (function
+          | Ok () -> ()
+          | Error e ->
+              say ~bad:true
+                (Printf.sprintf
+                   "%s removed from the list, but its AI review could not be \
+                    stopped: %s"
+                   (Gh.ref_to_string r) e)))
+      stopping
   in
 
   (* Every answer from GitHub is evidence about the token: any success proves
@@ -1236,7 +1250,9 @@ let () =
             on_api (Ok ());
             if listed () then begin
               let row, set_parent, classify =
-                render_pr ~token ~on_api ~on_gone:forget ~repo_labels pr
+                render_pr ~token ~on_api
+                  ~on_gone:(fun r stopping -> forget ~stopping r)
+                  ~repo_labels pr
               in
               El.set_children slot.el [ row ];
               (* Now, rather than in [render_pr]: a card the classifier or
