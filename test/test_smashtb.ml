@@ -1,6 +1,6 @@
 (* Unit tests for the parts that do not need a browser: pull request URL
    recognition, unified-diff parsing, Slack's message markup, the classifier's
-   labels and their colours, the AI reviews' Markdown, how far back the
+   labels and their colours, the AI reviews' Markdown and findings, how far back the
    history's dates are, and catching up with Slack.  Run with
    `dune test`. *)
 
@@ -13,6 +13,12 @@ let check name ok =
     incr failures;
     Printf.printf "FAIL %s\n" name
   end
+
+let occurrences ~sub s =
+  let n = String.length sub in
+  List.init (max 0 (String.length s - n + 1)) (fun i -> String.sub s i n)
+  |> List.filter (String.equal sub)
+  |> List.length
 
 let show = function None -> "none" | Some r -> Pr_url.to_string r
 
@@ -379,7 +385,7 @@ let () =
 
   (* AI reviews, rendered from untrusted Markdown. *)
   let html name md ~has ~lacks =
-    let out = Review_md.to_html md in
+    let out = (Review_md.render md).html in
     let contains sub =
       let n = String.length sub and m = String.length out in
       let rec go i = i + n <= m && (String.sub out i n = sub || go (i + 1)) in
@@ -415,6 +421,94 @@ let () =
   html "task lists and strikethrough" "- [x] done\n- ~~gone~~"
     ~has:[ "checked"; "<del>gone</del>" ]
     ~lacks:[];
+
+  (* Findings: the places reviews name, and what is posted for them. *)
+  let loc path first last = Some { Finding.path; first; last } in
+  let location s expected =
+    check
+      (Printf.sprintf "location %S" s)
+      (Finding.location_of_string s = expected)
+  in
+  location "src/a.ml:12" (loc "src/a.ml" 12 12);
+  location "src/a.ml:12-34" (loc "src/a.ml" 12 34);
+  location "src/a.ml#L12-L34" (loc "src/a.ml" 12 34);
+  location "src/a.ml:12:5" (loc "src/a.ml" 12 12);
+  location "./Makefile:3" (loc "Makefile" 3 3);
+  location "app/(console)/[id]/page.tsx:9"
+    (loc "app/(console)/[id]/page.tsx" 9 9);
+  List.iter
+    (fun s -> location s None)
+    [
+      "src/a.ml";
+      "14:02";
+      "http://localhost:8080";
+      "a.ml:0";
+      "a.ml:9-3";
+      "a.ml:";
+      "a.ml:x";
+      "f x.y:3";
+      "";
+    ];
+  let review =
+    "## Blocking\n\n\
+     1. [ ] `src/a.ml:2-3` \xe2\x80\x94 Off by one.\n\
+    \   Fix:\n\n\
+    \   ```\n\
+    \     x\n\
+    \   ```\n\n\
+     2. No place here.\n\
+     3. See **b.ml:7**, wrong.\n\
+    \   - [`c.ml:1`](c.ml#L1): nested\n\n\
+     `d.ml:4` is not in a list.\n"
+  in
+  let { Review_md.html = out; findings } = Review_md.render review in
+  let paths = List.map (fun (f : Finding.t) -> f.location.path) findings in
+  check "findings" (paths = [ "src/a.ml"; "b.ml"; "c.ml" ]);
+  let texts = List.map (fun (f : Finding.t) -> (f.text, f.rest)) findings in
+  let a_rest = "Off by one.\nFix:\n\n```\n  x\n```" in
+  let b = "See **b.ml:7**, wrong.\n- [`c.ml:1`](c.ml#L1): nested" in
+  check "findings: texts"
+    (texts
+    = [
+        ("`src/a.ml:2-3` \xe2\x80\x94 " ^ a_rest, a_rest);
+        (b, b);
+        ("[`c.ml:1`](c.ml#L1): nested", "nested");
+      ]);
+  List.iter
+    (fun (f : Finding.t) ->
+      let mark = Printf.sprintf "data-finding=\"%d\"" f.id in
+      check
+        (Printf.sprintf "findings: %s is marked once" f.location.path)
+        (occurrences ~sub:mark out = 1))
+    findings;
+  check "findings: a location alone in its paragraph stays"
+    (let md = "- `a.ml:1`:\n\n  ```\n  x\n  ```\n" in
+     List.map (fun (f : Finding.t) -> f.rest) (Review_md.render md).findings
+     = [ "`a.ml:1`:\n\n```\nx\n```" ]);
+  let patch = "@@ -1,2 +1,3 @@\n a\n+b\n c\n@@ -10,2 +11,2 @@\n-x\n+y\n z" in
+  let post ?(patch = Some patch) first last =
+    Finding.comment ~repo_url:"https://github.com/o/r" ~sha:"abc" ~patch
+      {
+        id = 0;
+        location = { path = "a (b).ml"; first; last };
+        text = "text";
+        rest = "rest";
+      }
+  in
+  let inline first last = loc "a (b).ml" first last in
+  check "comment: lines in the diff"
+    (post 2 3 = { inline = inline 2 3; body = "\xf0\x9f\x8e\xbe rest" });
+  check "comment: cut to what the diff shows"
+    (post 3 8 = { inline = inline 3 3; body = "\xf0\x9f\x8e\xbe text" });
+  check "comment: the hunk that shows the most"
+    (post 3 20 = { inline = inline 11 12; body = "\xf0\x9f\x8e\xbe text" });
+  let link lines = "https://github.com/o/r/blob/abc/a%20%28b%29.ml#" ^ lines in
+  check "comment: lines out of the diff"
+    (post 5 6
+    = { inline = None; body = "\xf0\x9f\x8e\xbe rest\n\n" ^ link "L5-L6" });
+  check "comment: no diff"
+    (post ~patch:None 2 2
+    = { inline = None; body = "\xf0\x9f\x8e\xbe rest\n\n" ^ link "L2" });
 
   (* How far back a day is: across month, year and leap-day boundaries. *)
   let recency name ~today d expected =

@@ -490,7 +490,7 @@ let render_pr ~token ~(on_api : (unit, string) result -> unit)
   let n = List.length pr.files in
   let error_box = El.div ~at:[ cls "error hidden" ] [] in
   let card = details ~at:[ cls "pr"; attr "open" "" ] [] in
-  let review = Review_view.make ~card pr in
+  let review = Review_view.make ~token ~on_api ~card pr in
 
   let set_all_files b =
     List.iter

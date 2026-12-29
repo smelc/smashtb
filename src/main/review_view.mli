@@ -18,7 +18,16 @@ type parts = {
           asked for and that starts later is stopped as well. *)
 }
 
-val make : card:Brr.El.t -> Gh.pr -> parts
-(** [make ~card pr] is the review of [pr], whose card is [card]. The pane only
-    shows while the card is unfolded, and the review is only asked after while
-    the card is on the page. *)
+val make :
+  token:string ->
+  on_api:((unit, string) result -> unit) ->
+  card:Brr.El.t ->
+  Gh.pr ->
+  parts
+(** [make ~token ~on_api ~card pr] is the review of [pr], whose card is [card].
+    The pane only shows while the card is unfolded, and the review is only asked
+    after while the card is on the page.
+
+    Each finding of the review that names a file and some lines has a button
+    that posts it on GitHub with [token], see {!Smashtb.Finding.comment}.
+    [on_api] is told how each of these posts went. *)

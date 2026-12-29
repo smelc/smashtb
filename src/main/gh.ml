@@ -223,6 +223,47 @@ let approve ~token ?(body = "") (r : pr_ref) : unit Task.t =
   let* _ = post ~token ~body:(Jstr.to_string (Json.encode payload)) url in
   return ()
 
+let comment ~token ~sha (r : pr_ref) (c : Smashtb.Finding.comment) :
+    string Task.t =
+  let url =
+    Printf.sprintf "%s/repos/%s/%s/pulls/%d/reviews" api r.owner r.repo r.number
+  in
+  let content =
+    match c.inline with
+    | None -> [ ("body", Jv.of_string c.body) ]
+    | Some { path; first; last } ->
+        (* GitHub refuses a start_line that is not before the line. *)
+        let start =
+          if first < last then
+            [
+              ("start_line", Jv.of_int first);
+              ("start_side", Jv.of_string "RIGHT");
+            ]
+          else []
+        in
+        let comment =
+          Jv.obj
+            (Array.of_list
+               ([
+                  ("path", Jv.of_string path);
+                  ("line", Jv.of_int last);
+                  ("side", Jv.of_string "RIGHT");
+                  ("body", Jv.of_string c.body);
+                ]
+               @ start))
+        in
+        [ ("comments", Jv.of_list Fun.id [ comment ]) ]
+  in
+  let payload =
+    Jv.obj
+      (Array.of_list
+         (("event", Jv.of_string "COMMENT")
+         :: ("commit_id", Jv.of_string sha)
+         :: content))
+  in
+  let* j = post ~token ~body:(Jstr.to_string (Json.encode payload)) url in
+  return (J.str ~default:(ref_url r) j "html_url")
+
 (* The token's own login, used to show who reviews are attributed to. *)
 let whoami ~token : string Task.t =
   let* j = get ~token (api ^ "/user") in

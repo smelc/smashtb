@@ -71,6 +71,17 @@ val approve : token:string -> ?body:string -> pr_ref -> unit Task.t
 (** [approve ~token ~body r] posts an approving review of [r] as the token's
     owner, with [body] as its text if non-empty (default: none). *)
 
+val comment :
+  token:string ->
+  sha:string ->
+  pr_ref ->
+  Smashtb.Finding.comment ->
+  string Task.t
+(** [comment ~token ~sha r c] posts a review of commit [sha] of [r] that neither
+    approves nor requests changes, as the token's owner, and is the review's
+    address on github.com. The review holds [c]: on lines of the diff when it is
+    inline, as its text otherwise. *)
+
 val whoami : token:string -> string Task.t
 (** [whoami ~token] is the login of the token's owner. *)
 

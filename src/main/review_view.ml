@@ -31,7 +31,31 @@ let is_open el = Jv.to_bool (Jv.get (El.to_jv el) "open")
 (* ": why", or "." when there is no why. *)
 let because why = if why = "" then "." else ": " ^ why
 
-let make ~card (pr : Gh.pr) =
+(* {1 Posted findings}
+
+   The findings posted on GitHub, with the address of their review there, so
+   that reloading the page does not offer to post them again. The oldest are
+   forgotten. *)
+
+let posted_key = "smashtb.posted-findings"
+let max_posted = 200
+
+let load_posted () =
+  match Option.map (fun s -> Json.decode (Jstr.v s)) (Store.get posted_key) with
+  | Some (Ok j) ->
+      Jread.list (fun v -> (Jread.str v "finding", Jread.str v "url")) j
+  | Some (Error _) | None -> []
+
+(* Read again each time, as another tab may have posted since. *)
+let save_posted finding url =
+  let to_jv (finding, url) =
+    Jv.obj [| ("finding", Jv.of_string finding); ("url", Jv.of_string url) |]
+  in
+  (finding, url) :: List.remove_assoc finding (load_posted ())
+  |> List.filteri (fun i _ -> i < max_posted)
+  |> Jv.of_list to_jv |> Json.encode |> Jstr.to_string |> Store.set posted_key
+
+let make ~token ~on_api ~card (pr : Gh.pr) =
   let url = pr.html_url in
   let name = Gh.ref_to_string pr.pr_ref in
   (* The classifier's label, without which no review can start. *)
@@ -185,11 +209,94 @@ let make ~card (pr : Gh.pr) =
         refresh_pane ()
       end);
 
+  (* The button that posts [finding], of the review of commit [sha], and then
+     the link to it. [key] tells the finding from any other. *)
+  let post_finding ~sha ~key slot (finding : Smashtb.Finding.t) =
+    let show_posted url =
+      El.set_children slot
+        [
+          El.a
+            ~at:
+              [
+                cls "finding-posted";
+                At.href (Jstr.v url);
+                At.title (Jstr.v "Posted on GitHub. Click to see it there.");
+              ]
+            [ txt "Posted" ];
+        ]
+    in
+    match List.assoc_opt key (load_posted ()) with
+    | Some url -> show_posted url
+    | None ->
+        let { Smashtb.Finding.path; first; last } = finding.location in
+        let lines first last =
+          if first = last then Printf.sprintf "line %d" first
+          else Printf.sprintf "lines %d-%d" first last
+        in
+        let file =
+          List.find_opt (fun (f : Gh.file) -> f.filename = path) pr.files
+        in
+        (* The files are those of the head commit: they say nothing of the
+           lines of an older one. *)
+        let current = sha = pr.head_sha in
+        let patch =
+          if current then Option.bind file (fun (f : Gh.file) -> f.patch)
+          else None
+        in
+        let comment =
+          Smashtb.Finding.comment
+            ~repo_url:
+              (Printf.sprintf "https://github.com/%s/%s" pr.pr_ref.owner
+                 pr.pr_ref.repo)
+            ~sha ~patch finding
+        in
+        let title =
+          match comment.inline with
+          | Some l ->
+              Printf.sprintf
+                "Post this finding on GitHub now, as a review with a comment \
+                 on %s of %s."
+                (lines l.first l.last) path
+          | None ->
+              Printf.sprintf
+                "Post this finding on GitHub now, as the text of a review that \
+                 links to %s of %s: %s."
+                (lines first last) path
+                (if current then "the diff does not show them"
+                 else "the review is of an older commit")
+        in
+        let error = El.span ~at:[ cls "finding-error" ] [] in
+        let btn = ref (El.div []) in
+        btn :=
+          button ~classes:"btn tiny" ~title "Post" (fun () ->
+              set_disabled !btn true;
+              El.set_children !btn [ txt "Posting\xe2\x80\xa6" ];
+              El.set_children error [];
+              Fut.await (Gh.comment ~token ~sha pr.pr_ref comment) (function
+                | Ok url ->
+                    on_api (Ok ());
+                    save_posted key url;
+                    show_posted url
+                | Error e ->
+                    on_api (Error e);
+                    set_disabled !btn false;
+                    El.set_children !btn [ txt "Post" ];
+                    El.set_children error [ txt ("Could not post: " ^ e) ]));
+        El.set_children slot [ !btn; error ]
+  in
   (* Safe to set as HTML: see {!Smashtb.Review_md}. Its links open next to
      the page rather than in its place. *)
-  let render md =
-    Jv.set (El.to_jv body) "innerHTML"
-      (Jv.of_string (Smashtb.Review_md.to_html md));
+  let render ~sha ~finished md =
+    let { Smashtb.Review_md.html; findings } = Smashtb.Review_md.render md in
+    Jv.set (El.to_jv body) "innerHTML" (Jv.of_string html);
+    List.iter
+      (fun (f : Smashtb.Finding.t) ->
+        let key = Printf.sprintf "%s %.0f %d" url finished f.id in
+        Option.iter
+          (fun slot -> post_finding ~sha ~key slot f)
+          (El.find_first_by_selector ~root:body
+             (Jstr.v (Printf.sprintf "[data-finding=\"%d\"]" f.id))))
+      findings;
     El.fold_find_by_selector ~root:body
       (fun a () ->
         El.set_at (Jstr.v "target") (Some (Jstr.v "_blank")) a;
@@ -229,7 +336,7 @@ let make ~card (pr : Gh.pr) =
       Fut.await (Reviewer.markdown ~url) (fun res ->
           if !shown = Some (file, finished) then
             match res with
-            | Ok md -> render md
+            | Ok md -> render ~sha:r.sha ~finished md
             | Error e ->
                 El.set_children body
                   [

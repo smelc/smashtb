@@ -6,7 +6,7 @@
 A single-page app for working through a batch of GitHub pull requests. Paste
 the links, read the diffs, approve or dismiss each one.
 
-Written in OCaml 5.5.1 and compiled to JavaScript with js_of_ocaml, using
+Written in OCaml 5.5.2 and compiled to JavaScript with js_of_ocaml, using
 [brr](https://erratique.ch/software/brr) for the DOM and fetch bindings.
 
 ---
@@ -20,7 +20,7 @@ Written in OCaml 5.5.1 and compiled to JavaScript with js_of_ocaml, using
 ## Getting started
 
 ```
-./setup.sh          # creates ./_opam with OCaml 5.5.1 and the dependencies
+./setup.sh          # creates ./_opam with OCaml 5.5.2 and the dependencies
 direnv allow        # so the switch loads automatically from now on
 export GITHUB_TOKEN=github_pat_...
 ./run.sh            # builds, then serves on http://localhost:8080
@@ -164,6 +164,14 @@ review status <id>
 - Click the *AI reviewed* badge, or **Hide**, to hide or show the review. It is
   read from its file each time the pull request is loaded. Raw HTML in it is
   dropped, and images are shown as links, so a review loads nothing.
+- **Post**, next to a finding, posts it on GitHub straight away, as a review
+  that neither approves nor requests changes. A finding is a list item that
+  names a file and some lines in its first paragraph, such as
+  `` 1. `src/a.ml:12-34` — ... ``. It goes on those lines when the diff shows
+  them. Otherwise, or when the review is of an older commit, it is the text of
+  the review, with a link to the lines. Once posted, the button is a link to it,
+  also after a reload. What is posted starts with 🎾, so that reviewers know
+  it comes from smashtb.
 
 `examples/opencode_reviewer.py` is such a reviewer, asking [opencode](https://opencode.ai) for the review.
 It checks the pull request out, with its base as `main`, and gives opencode the

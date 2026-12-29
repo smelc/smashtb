@@ -604,6 +604,11 @@ details[open] > summary > .chev { transform: rotate(90deg); }
 .md th { background: var(--bg-soft); text-align: left; }
 .md hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
 
+/* A finding's button, or the link to it once posted. */
+.finding { float: right; margin-left: 8px; font-size: 11px; text-align: right; }
+.finding-posted { color: var(--ok); }
+.finding-error { display: block; max-width: 220px; color: var(--danger); }
+
 /* Too narrow for both side by side: the review goes below its card. */
 @media (max-width: 1100px) {
   .pr-row { flex-direction: column; align-items: stretch; }

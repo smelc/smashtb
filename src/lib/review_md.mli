@@ -6,6 +6,19 @@
     an image becomes a link to it, so that showing a review loads nothing from
     elsewhere. *)
 
-val to_html : string -> string
-(** [to_html md] is the HTML for [md]: CommonMark, with the tables,
-    strikethrough and task lists GitHub has too, made safe as above. *)
+type t = {
+  html : string;
+      (** the HTML for the Markdown: CommonMark, with the tables, strikethrough
+          and task lists GitHub has too, made safe as above *)
+  findings : Finding.t list;
+      (** the review's findings that name a place in the code, in order *)
+}
+
+val render : string -> t
+(** [render md] is the review [md].
+
+    A finding is a list item whose first paragraph names a file and some of its
+    lines, see {!Finding.location_of_string}, in a code span or as a word; the
+    first such place is the finding's. Its paragraph starts with an empty
+    [<span class="finding" data-finding="id">] in the HTML, [id] being the
+    finding's, for the page to put its button in. *)
