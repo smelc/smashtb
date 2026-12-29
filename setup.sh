@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-OCAML_VERSION=5.5.1
+OCAML_VERSION=5.5.2
 
 if [ ! -d _opam ]; then
   echo "Creating a local opam switch with OCaml ${OCAML_VERSION}..."
@@ -14,7 +14,7 @@ if [ ! -d _opam ]; then
 fi
 
 eval "$(opam env --switch="$PWD" --set-switch)"
-opam install -y dune brr js_of_ocaml-compiler
+opam install -y dune brr cmarkit js_of_ocaml-compiler
 
 echo
 echo "Done. OCaml $(ocaml -version | awk '{print $NF}') in $PWD/_opam"
